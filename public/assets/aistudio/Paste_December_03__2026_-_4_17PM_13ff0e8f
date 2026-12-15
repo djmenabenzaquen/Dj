@@ -1,0 +1,749 @@
+Para evitar fallos de audio (AudioContext suspendido, errores de disconnect o decodificación de archivos pesados), errores de IndexedDB/Firestore/MIDI y choques de botones en pantalla, el código debe blindarse con protección en cada llamada externa, valores por defecto seguros y ejecución segura tras interacción del usuario.
+
+Aquí tienes las versiones endurecidas de stems2Engine.ts, stemScriptInterpreter.ts, StemsRgbAndMappingPanel.tsx y un gestor de seguridad (src/utils/safeBoothGuards.ts) para que ningún error rompa la cabina.
+
+1. Guardias de seguridad globales y audio (src/utils/safeBoothGuards.ts)
+Evita que AudioContext falle en entornos restringidos, limita el tamaño de lectura de archivos para no congelar el navegador y envuelve operaciones de almacenamiento (localStorage / indexedDB) en bloques seguros.
+
+TypeScript
+export function createSafeAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return null;
+    return new AudioCtx();
+  } catch {
+    return null;
+  }
+}
+
+export async function resumeAudioContextSafely(
+  ctx: AudioContext | null | undefined
+): Promise<boolean> {
+  if (!ctx) return false;
+  try {
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    return ctx.state === 'running';
+  } catch {
+    return false;
+  }
+}
+
+export function safeLocalStorageGet(key: string): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function safeLocalStorageSet(key: string, value: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Evita fallos en modo incógnito o cuota llena
+  }
+}
+2. Motor de Stems 2.0 y ondas RGB blindado (src/audio/stems2Engine.ts)
+Protege la apertura de IndexedDB, limita el decodificado a archivos válidos menores a 80 MB y garantiza siempre un arreglo válido de RgbWaveformSlice[] aunque el archivo no pueda decodificarse.
+
+TypeScript
+import {
+  createSafeAudioContext,
+  resumeAudioContextSafely,
+} from '../utils/safeBoothGuards';
+
+export type StemsRealtimeMode = 'always' | 'on-demand';
+export type WaveformColorMode = 'stems-rgb' | 'classic';
+export type StemPart = 'vocal' | 'instru' | 'bass' | 'kick' | 'hihat';
+
+export interface StemMixState {
+  vocal: number;
+  instru: number;
+  bass: number;
+  kick: number;
+  hihat: number;
+}
+
+export interface RgbWaveformSlice {
+  lowRed: number;
+  midGreen: number;
+  highBlue: number;
+}
+
+export const DEFAULT_STEM_MIX: StemMixState = {
+  vocal: 0.5,
+  instru: 0.5,
+  bass: 0.5,
+  kick: 0.5,
+  hihat: 0.5,
+};
+
+export function buildFallbackWaveformSlices(
+  seedText = 'menahem',
+  slicesCount = 96
+): RgbWaveformSlice[] {
+  const safeCount = Math.max(16, Math.min(512, slicesCount));
+  let hash = 7;
+  for (let i = 0; i < seedText.length; i++) {
+    hash = (hash * 31 + seedText.charCodeAt(i)) % 100000;
+  }
+
+  return Array.from({ length: safeCount }, (_, i) => {
+    const waveA = Math.abs(Math.sin((i + hash) * 0.14));
+    const waveB = Math.abs(Math.cos((i * 1.7 + hash) * 0.09));
+    const waveC = Math.abs(Math.sin((i * 2.3 + hash) * 0.21));
+    return {
+      lowRed: Number(Math.min(1, 0.2 + waveA * 0.8).toFixed(3)),
+      midGreen: Number(Math.min(1, 0.18 + waveB * 0.78).toFixed(3)),
+      highBlue: Number(Math.min(1, 0.15 + waveC * 0.75).toFixed(3)),
+    };
+  });
+}
+
+const STEMS_CACHE_DB = 'MenahemPreparedStemsDB';
+const STEMS_STORE = 'prepared_waveforms';
+const MAX_ANALYZE_BYTES = 80 * 1024 * 1024;
+
+function openStemsDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(STEMS_CACHE_DB, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(STEMS_STORE)) {
+          req.result.createObjectStore(STEMS_STORE, { keyPath: 'trackId' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function getPreparedStemWaveform(
+  trackId: string
+): Promise<RgbWaveformSlice[] | null> {
+  if (!trackId) return null;
+  const db = await openStemsDb();
+  if (!db) return null;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STEMS_STORE, 'readonly');
+      const req = tx.objectStore(STEMS_STORE).get(trackId);
+      req.onsuccess = () => {
+        const slices = req.result?.slices;
+        resolve(Array.isArray(slices) && slices.length > 0 ? slices : null);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function savePreparedStemWaveform(
+  trackId: string,
+  slices: RgbWaveformSlice[]
+): Promise<void> {
+  const db = await openStemsDb();
+  if (!db) return;
+
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(STEMS_STORE, 'readwrite');
+      tx.objectStore(STEMS_STORE).put({
+        trackId,
+        slices,
+        preparedAt: Date.now(),
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function analyzeAndPrepareTrackStems(
+  trackId: string,
+  file: File | undefined | null,
+  slicesCount = 160
+): Promise<RgbWaveformSlice[]> {
+  const fallback = buildFallbackWaveformSlices(trackId || file?.name || 'track', slicesCount);
+  if (!trackId || !file || file.size <= 0 || file.size > MAX_ANALYZE_BYTES) {
+    return fallback;
+  }
+
+  const cached = await getPreparedStemWaveform(trackId);
+  if (cached) return cached;
+
+  const ctx = createSafeAudioContext();
+  if (!ctx) return fallback;
+
+  try {
+    await resumeAudioContextSafely(ctx);
+    const rawBuffer = await file.arrayBuffer();
+    const decoded = await new Promise<AudioBuffer | null>((resolve) => {
+      ctx.decodeAudioData(
+        rawBuffer.slice(0),
+        (buf) => resolve(buf),
+        () => resolve(null)
+      );
+    });
+
+    if (!decoded || decoded.length === 0) return fallback;
+
+    const data = decoded.getChannelData(0);
+    const safeSlices = Math.max(24, Math.min(360, slicesCount));
+    const blockSize = Math.max(1, Math.floor(data.length / safeSlices));
+    const slices: RgbWaveformSlice[] = [];
+
+    let lowPass = 0;
+    let bandPass = 0;
+
+    for (let i = 0; i < safeSlices; i++) {
+      const start = i * blockSize;
+      const end = Math.min(data.length, start + blockSize);
+      let sumLow = 0;
+      let sumMid = 0;
+      let sumHigh = 0;
+      let count = 0;
+
+      for (let j = start; j < end; j += 4) {
+        const sample = Number.isFinite(data[j]) ? data[j] : 0;
+        lowPass = lowPass + 0.04 * (sample - lowPass);
+        const withoutLow = sample - lowPass;
+        bandPass = bandPass + 0.25 * (withoutLow - bandPass);
+        const high = withoutLow - bandPass;
+
+        sumLow += lowPass * lowPass;
+        sumMid += bandPass * bandPass;
+        sumHigh += high * high;
+        count++;
+      }
+
+      const norm = Math.max(1, count);
+      slices.push({
+        lowRed: Math.min(1, Math.sqrt(sumLow / norm) * 3.2),
+        midGreen: Math.min(1, Math.sqrt(sumMid / norm) * 3.8),
+        highBlue: Math.min(1, Math.sqrt(sumHigh / norm) * 5.0),
+      });
+    }
+
+    await savePreparedStemWaveform(trackId, slices);
+    return slices.length > 0 ? slices : fallback;
+  } catch {
+    return fallback;
+  } finally {
+    try {
+      await ctx.close();
+    } catch {
+      // Ignora cierre de contexto ya cerrado
+    }
+  }
+}
+3. Intérprete VDJScript sin excepciones (src/midi/stemScriptInterpreter.ts)
+Valida entradas nulas o vacías, normaliza porcentajes fuera de rango y evita mutaciones inesperadas.
+
+TypeScript
+import {
+  DEFAULT_STEM_MIX,
+  type StemMixState,
+  type StemPart,
+} from '../audio/stems2Engine';
+
+const VALID_PARTS: StemPart[] = ['vocal', 'instru', 'bass', 'kick', 'hihat'];
+
+function normalizePart(raw: unknown): StemPart | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.replace(/['"]/g, '').trim().toLowerCase();
+  if (clean === 'hi-hat' || clean === 'hihat') return 'hihat';
+  if (clean === 'instrumental') return 'instru';
+  return VALID_PARTS.includes(clean as StemPart) ? (clean as StemPart) : null;
+}
+
+function clampMixValue(val: unknown, fallback = 0.5): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Number(Math.min(1, Math.max(0, num)).toFixed(2));
+}
+
+export function sanitizeStemMix(input?: Partial<StemMixState> | null): StemMixState {
+  return {
+    vocal: clampMixValue(input?.vocal, DEFAULT_STEM_MIX.vocal),
+    instru: clampMixValue(input?.instru, DEFAULT_STEM_MIX.instru),
+    bass: clampMixValue(input?.bass, DEFAULT_STEM_MIX.bass),
+    kick: clampMixValue(input?.kick, DEFAULT_STEM_MIX.kick),
+    hihat: clampMixValue(input?.hihat, DEFAULT_STEM_MIX.hihat),
+  };
+}
+
+export function executeStemScript(
+  script: string,
+  current?: Partial<StemMixState> | null
+): StemMixState {
+  let next = sanitizeStemMix(current);
+  if (typeof script !== 'string' || !script.trim()) return next;
+
+  const commands = script
+    .split('&')
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  for (const cmd of commands) {
+    try {
+      const isolateMatch = cmd.match(
+        /^stem_pad\s+isolate\s+['"]?([a-zA-Z-]+)['"]?$/i
+      );
+      if (isolateMatch) {
+        const part = normalizePart(isolateMatch[1]);
+        if (part) {
+          const isAlreadyIsolated =
+            next[part] > 0 &&
+            VALID_PARTS.every((p) => (p === part ? true : next[p] === 0));
+
+          next = isAlreadyIsolated
+            ? { ...DEFAULT_STEM_MIX }
+            : {
+                vocal: part === 'vocal' ? 0.5 : 0,
+                instru: part === 'instru' ? 0.5 : 0,
+                bass: part === 'bass' ? 0.5 : 0,
+                kick: part === 'kick' ? 0.5 : 0,
+                hihat: part === 'hihat' ? 0.5 : 0,
+              };
+        }
+        continue;
+      }
+
+      const padMatch = cmd.match(/^stem_pad\s+['"]?([a-zA-Z-]+)['"]?$/i);
+      if (padMatch) {
+        const part = normalizePart(padMatch[1]);
+        if (part) {
+          next[part] = next[part] > 0 ? 0 : 0.5;
+        }
+        continue;
+      }
+
+      const levelMatch = cmd.match(
+        /^stem\s+['"]?([a-zA-Z-]+)['"]?\s+(\d+(?:\.\d+)?)%$/i
+      );
+      if (levelMatch) {
+        const part = normalizePart(levelMatch[1]);
+        const pct = Number(levelMatch[2]);
+        if (part && Number.isFinite(pct)) {
+          next[part] = clampMixValue(pct / 100, 0.5);
+        }
+      }
+    } catch {
+      // Continúa con el siguiente comando sin romper la ejecución
+    }
+  }
+
+  return next;
+}
+
+export interface StemKeyMapping {
+  id: string;
+  keyCombo: string;
+  label: string;
+  script: string;
+}
+
+export const DEFAULT_STEM_KEY_MAPPINGS: StemKeyMapping[] = [
+  { id: 'mute_vocal', keyCombo: '1', label: 'Silenciar / Activar Voz', script: "stem_pad 'vocal'" },
+  { id: 'iso_vocal', keyCombo: 'Shift+1', label: 'Aislar Voz (Acapella)', script: "stem_pad isolate 'vocal'" },
+  { id: 'mute_instru', keyCombo: '2', label: 'Silenciar / Activar Instru', script: "stem_pad 'instru'" },
+  { id: 'mute_bass', keyCombo: '3', label: 'Silenciar / Activar Bass', script: "stem_pad 'bass'" },
+  { id: 'mute_kick', keyCombo: '4', label: 'Silenciar / Activar Kick', script: "stem_pad 'kick'" },
+  { id: 'mute_hihat', keyCombo: '5', label: 'Silenciar / Activar HiHat', script: "stem_pad 'hihat'" },
+  {
+    id: 'reset_all',
+    keyCombo: '0',
+    label: 'Restaurar todos los Stems (50%)',
+    script: "stem 'Vocal' 50% & stem 'Instru' 50% & stem 'Bass' 50% & stem 'Kick' 50% & stem 'HiHat' 50%",
+  },
+];
+4. Panel de Stems 2.0 y Ondas RGB sin fallos (src/components/StemsRgbAndMappingPanel.tsx)
+Usa buildFallbackWaveformSlices como respaldo inmediato para que nunca falten barras de onda, protege localStorage y evita disparar atajos de teclado mientras el usuario escribe en un campo de texto.
+
+TypeScript
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  buildFallbackWaveformSlices,
+  DEFAULT_STEM_MIX,
+  type RgbWaveformSlice,
+  type StemMixState,
+  type StemsRealtimeMode,
+  type WaveformColorMode,
+} from '../audio/stems2Engine';
+import {
+  DEFAULT_STEM_KEY_MAPPINGS,
+  executeStemScript,
+  sanitizeStemMix,
+  type StemKeyMapping,
+} from '../midi/stemScriptInterpreter';
+import {
+  safeLocalStorageGet,
+  safeLocalStorageSet,
+} from '../utils/safeBoothGuards';
+
+const MAPPING_STORAGE_KEY = 'menahem_stems_vdjscript_mappings_v1';
+
+interface Props {
+  deckLabel: 'A' | 'B';
+  trackTitle: string;
+  rgbSlices?: RgbWaveformSlice[];
+  stemsState?: StemMixState;
+  onChangeStemsState: (next: StemMixState) => void;
+  realtimeMode: StemsRealtimeMode;
+  onChangeRealtimeMode: (mode: StemsRealtimeMode) => void;
+  colorMode: WaveformColorMode;
+  onChangeColorMode: (mode: WaveformColorMode) => void;
+  onPrepareTrackStems?: () => void;
+  isPreparing?: boolean;
+}
+
+export const StemsRgbAndMappingPanel: React.FC<Props> = ({
+  deckLabel,
+  trackTitle,
+  rgbSlices,
+  stemsState,
+  onChangeStemsState,
+  realtimeMode,
+  onChangeRealtimeMode,
+  colorMode,
+  onChangeColorMode,
+  onPrepareTrackStems,
+  isPreparing = false,
+}) => {
+  const safeStems = useMemo(() => sanitizeStemMix(stemsState), [stemsState]);
+
+  const [mappings, setMappings] = useState<StemKeyMapping[]>(() => {
+    const raw = safeLocalStorageGet(MAPPING_STORAGE_KEY);
+    if (!raw) return DEFAULT_STEM_KEY_MAPPINGS;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) && parsed.length > 0
+        ? parsed
+        : DEFAULT_STEM_KEY_MAPPINGS;
+    } catch {
+      return DEFAULT_STEM_KEY_MAPPINGS;
+    }
+  });
+
+  const [customScript, setCustomScript] = useState("stem_pad isolate 'vocal'");
+  const [showMapper, setShowMapper] = useState(false);
+
+  const displaySlices = useMemo(() => {
+    if (Array.isArray(rgbSlices) && rgbSlices.length > 0) {
+      return rgbSlices;
+    }
+    return buildFallbackWaveformSlices(`${deckLabel}_${trackTitle}`, 96);
+  }, [deckLabel, rgbSlices, trackTitle]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.key) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      const combo = `${e.shiftKey ? 'Shift+' : ''}${e.key.toUpperCase()}`;
+      const found = mappings.find(
+        (m) =>
+          m.keyCombo.toUpperCase() === combo ||
+          m.keyCombo.toUpperCase() === e.key.toUpperCase()
+      );
+      if (found) {
+        e.preventDefault();
+        onChangeStemsState(executeStemScript(found.script, safeStems));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mappings, onChangeStemsState, safeStems]);
+
+  const handleSaveMappings = () => {
+    safeLocalStorageSet(MAPPING_STORAGE_KEY, JSON.stringify(mappings));
+    setShowMapper(false);
+  };
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-neutral-950 p-3 text-white">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-bold text-emerald-300">
+            STEMS 2.0 · DECK {deckLabel}
+          </span>
+
+          <label className="flex items-center gap-1 text-neutral-300">
+            <span>stemsRealtime:</span>
+            <select
+              value={realtimeMode}
+              onChange={(e) =>
+                onChangeRealtimeMode(e.target.value as StemsRealtimeMode)
+              }
+              className="rounded border border-white/15 bg-neutral-900 px-2 py-1 text-xs text-white"
+            >
+              <option value="always">Always (Siempre al cargar)</option>
+              <option value="on-demand">On-Demand (Ahorrar CPU)</option>
+            </select>
+          </label>
+
+          <label className="flex items-center gap-1 text-neutral-300">
+            <span>ColoredWaveforms:</span>
+            <select
+              value={colorMode}
+              onChange={(e) =>
+                onChangeColorMode(e.target.value as WaveformColorMode)
+              }
+              className="rounded border border-white/15 bg-neutral-900 px-2 py-1 text-xs text-white"
+            >
+              <option value="stems-rgb">Stems / RGB (Rojo·Verde·Azul)</option>
+              <option value="classic">Clásico</option>
+            </select>
+          </label>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          {onPrepareTrackStems && (
+            <button
+              type="button"
+              disabled={isPreparing}
+              onClick={onPrepareTrackStems}
+              className="rounded border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1 font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+            >
+              {isPreparing
+                ? 'Analizando Stems...'
+                : 'Preparar separación de pistas'}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowMapper((v) => !v)}
+            className="rounded border border-white/15 bg-neutral-900 px-2.5 py-1 font-medium hover:bg-neutral-800"
+          >
+            Mapeo VDJScript
+          </button>
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-white/10 bg-neutral-900/80 p-2">
+        <div className="mb-1 flex items-center justify-between text-[11px] text-neutral-400">
+          <span className="truncate font-medium text-white">
+            {trackTitle || 'Pista activa'}
+          </span>
+          <span>
+            {colorMode === 'stems-rgb'
+              ? 'Rojo: Graves · Verde: Voz/Medios · Azul: Agudos'
+              : 'Modo Onda Clásica'}
+          </span>
+        </div>
+
+        <div className="flex h-14 items-end gap-[2px] overflow-hidden rounded bg-black px-1.5 py-1">
+          {displaySlices.map((slice, idx) => {
+            const red = Math.min(
+              255,
+              Math.round(
+                slice.lowRed *
+                  255 *
+                  Math.min(1, safeStems.kick + safeStems.bass)
+              )
+            );
+            const green = Math.min(
+              255,
+              Math.round(
+                slice.midGreen *
+                  255 *
+                  Math.min(1, safeStems.vocal + safeStems.instru)
+              )
+            );
+            const blue = Math.min(
+              255,
+              Math.round(slice.highBlue * 255 * Math.min(1, safeStems.hihat * 2))
+            );
+            const heightPct = Math.max(
+              14,
+              Math.min(
+                100,
+                Math.round(
+                  Math.max(slice.lowRed, slice.midGreen, slice.highBlue) * 100
+                )
+              )
+            );
+            const barColor =
+              colorMode === 'stems-rgb'
+                ? `rgb(${red}, ${green}, ${blue})`
+                : '#34d399';
+
+            return (
+              <span
+                key={idx}
+                className="flex-1 rounded-t-sm transition-colors"
+                style={{ height: `${heightPct}%`, backgroundColor: barColor }}
+              />
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          {(
+            [
+              ['vocal', 'Vocal'],
+              ['instru', 'Instru'],
+              ['bass', 'Bass'],
+              ['kick', 'Kick'],
+              ['hihat', 'HiHat'],
+            ] as const
+          ).map(([key, label]) => {
+            const isOn = safeStems[key] > 0;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() =>
+                  onChangeStemsState(
+                    executeStemScript(`stem_pad '${key}'`, safeStems)
+                  )
+                }
+                className={`rounded-lg px-3 py-1.5 font-semibold transition ${
+                  isOn
+                    ? 'bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/50'
+                    : 'bg-neutral-900 text-neutral-500 hover:text-neutral-300'
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          <button
+            type="button"
+            onClick={() =>
+              onChangeStemsState(
+                executeStemScript("stem_pad isolate 'vocal'", safeStems)
+              )
+            }
+            className="rounded-lg bg-amber-500/20 px-2.5 py-1.5 font-semibold text-amber-200 ring-1 ring-amber-400/40 hover:bg-amber-500/30"
+          >
+            Acapella
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onChangeStemsState(
+                executeStemScript("stem_pad 'vocal'", safeStems)
+              )
+            }
+            className="rounded-lg bg-sky-500/20 px-2.5 py-1.5 font-semibold text-sky-200 ring-1 ring-sky-400/40 hover:bg-sky-500/30"
+          >
+            Instrumental
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeStemsState({ ...DEFAULT_STEM_MIX })}
+            className="rounded-lg border border-white/15 bg-neutral-900 px-2.5 py-1.5 font-medium text-neutral-200 hover:bg-neutral-800"
+          >
+            Restaurar (50%)
+          </button>
+        </div>
+      </div>
+
+      {showMapper && (
+        <div className="flex flex-col gap-2 rounded-lg border border-white/15 bg-neutral-900 p-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold text-white">
+              Mapeo de Teclado / Controlador (VDJScript)
+            </span>
+            <button
+              type="button"
+              onClick={handleSaveMappings}
+              className="rounded bg-emerald-500 px-3 py-1 font-bold text-neutral-950 hover:bg-emerald-400"
+            >
+              Guardar Mapeo
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            {mappings.map((m, index) => (
+              <div
+                key={m.id}
+                className="grid grid-cols-12 items-center gap-2 rounded bg-neutral-950 p-1.5"
+              >
+                <span className="col-span-4 truncate text-neutral-300">
+                  {m.label}
+                </span>
+                <input
+                  type="text"
+                  value={m.keyCombo}
+                  onChange={(e) => {
+                    const copy = [...mappings];
+                    copy[index] = { ...m, keyCombo: e.target.value };
+                    setMappings(copy);
+                  }}
+                  className="col-span-2 rounded border border-white/15 bg-neutral-900 px-2 py-1 font-mono text-amber-300"
+                />
+                <input
+                  type="text"
+                  value={m.script}
+                  onChange={(e) => {
+                    const copy = [...mappings];
+                    copy[index] = { ...m, script: e.target.value };
+                    setMappings(copy);
+                  }}
+                  className="col-span-6 rounded border border-white/15 bg-neutral-900 px-2 py-1 font-mono text-cyan-200"
+                />
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-1 flex gap-2">
+            <input
+              type="text"
+              value={customScript}
+              onChange={(e) => setCustomScript(e.target.value)}
+              placeholder="Ej: stem_pad isolate 'vocal'"
+              className="flex-1 rounded border border-white/15 bg-neutral-950 px-2.5 py-1 font-mono text-xs text-white"
+            />
+            <button
+              type="button"
+              onClick={() =>
+                onChangeStemsState(executeStemScript(customScript, safeStems))
+              }
+              className="rounded bg-sky-500 px-3 py-1 font-semibold text-neutral-950 hover:bg-sky-400"
+            >
+              Probar Acción
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+Verificación: Si al abrir la vista previa o al pulsar Preparar separación de pistas / Probar Acción no aparece ningún mensaje en la consola ni salta Protección de Cabina · Recuperación Segura, el blindaje quedó activo. Si te sigue saliendo algún mensaje en la consola de AI Studio o en el navegador, compártelo aquí para aislarlo.

@@ -1,0 +1,152 @@
+# Menahem Pro DJ Programs — Plan de entrega
+
+## Resultado
+
+Una cabina DJ real, en español y con identidad propia, que se abre desde el navegador y se instala como aplicación (PWA). Permite cargar música del equipo o de una memoria USB, mezclar en 2 o 4 platos, preescuchar por audífonos, grabar el set, responder a la Numark DJ2GO2 Touch, proyectar un show visual en una segunda pantalla, conversar con DJ Monkey AI sin gastar créditos y administrar cuentas e Ingresos desde el panel del Dueño.
+
+La primera pantalla es la puerta de acceso de la marca. Desde ahí se entra con una cuenta o con el modo local de prueba; la cabina es la experiencia principal.
+
+## Decisiones confirmadas
+
+- **Dueño/Administrador principal:** `djmenabenzaquen@gmail.com`.
+- **Nombre oficial:** Menahem Pro DJ Programs. Toda la interfaz en castellano.
+- **Tema:** Luz Nocturna por defecto (`#050505`, `#0c0f14`, `#131720`, tinta `#ffffff`) y Luz de Día estricta (`#fffdf7`, `#ffffff`, `#f4f6f8`, tinta `#000000`). El rojo se reserva para grabación e Ingresos.
+- **DJ Monkey AI:** la imagen adjunta del gorila con corona y audífonos es su avatar. El resto de la marca es tipográfico.
+- **Cero créditos externos:** recomendaciones, portadas procedurales, visuales y voz de DJ Monkey AI funcionan en el dispositivo, sin modelos pagos ni APIs de IA.
+
+## Límites de la plataforma y adaptaciones
+
+Estos puntos cambian la arquitectura de los planes adjuntos y deben quedar claros antes de aprobar:
+
+- El proyecto se publica como **sitio estático Next.js + PWA**. No hay servidor propio: no se usa Firebase/Firestore, no hay reglas de Firestore desplegables, no hay Express/WebSocket, no hay SSR autenticado ni Server Actions.
+- El backend será **Enter Cloud**: autenticación, base de datos PostgreSQL y almacenamiento. Las reglas de acceso se aplican con permisos a nivel de fila.
+- No se generan instaladores `.exe` / `.dmg` ni proyectos nativos Capacitor. La instalación es PWA; el código queda disponible para empaquetar aparte.
+- **La biblioteca de audio permanece en el dispositivo** (IndexedDB). La nube sincroniza perfiles, preferencias, metadatos, cues, crates, chats y registros de acceso. No se promete almacenamiento real de 2 TB / 500 GB: las cuotas se muestran como referencia del plan y el límite real lo impone la plataforma. Subir audio completo a la nube queda fuera de esta entrega.
+- **YouTube es la única fuente online.** Requiere internet y usa el reproductor oficial. Su audio no puede pasar por el ecualizador, el crossfader ni la preescucha del motor Web Audio; se controla con play, pausa, seek y volumen del reproductor. Se avisa en la interfaz.
+- **Stems:** la separación real de vocal/instrumental no es viable sin modelos. Se ofrece un EQ de 5 bandas aproximado, etiquetado como tal.
+- **Voz de DJ Monkey AI:** usa la síntesis del dispositivo y sale por la salida predeterminada, no aislada a audífonos. La transcripción escrita queda siempre visible.
+- **PIN de acceso rápido:** es un desbloqueo local del dispositivo con PBKDF2 + salt. No sustituye la sesión de Enter Cloud ni concede acceso a la nube, al panel de administración ni a Ingresos.
+- **Avisos y correos:** no hay envío de correos transaccionales. Las invitaciones de administrador se registran y se aplican cuando ese correo crea su cuenta.
+
+## Alcance
+
+### 1. Puerta de acceso, cuentas y roles
+
+- [ ] Pantalla de acceso con la marca, inicio de sesión, creación de cuenta, mostrar/ocultar contraseña y correo recordado.
+- [ ] Registro con correo, contraseña, nombre de usuario, avatar, edad mínima de 10 años y sexo opcional; mensajes de validación claros.
+- [ ] Perfiles recordados en el dispositivo con foto, nombre y PIN de 4/6 dígitos; el PIN se guarda como verificador PBKDF2 + salt, nunca en texto plano.
+- [ ] Modo local de prueba sin cuenta: permite usar la cabina y la biblioteca local, sin Ingresos, sin administración y sin sincronización.
+- [ ] `djmenabenzaquen@gmail.com` recibe el rol de Dueño; los demás entran como usuario. Nadie puede auto-promoverse.
+- [ ] Cierre de sesión y bloqueo rápido; los datos privados no aparecen antes de autenticarse.
+- [ ] Estados claros de sesión: nube conectada, sin conexión, cuenta local y cambios pendientes.
+
+### 2. Cabina y mezcla
+
+- [ ] Disposición Deck A a la izquierda, mezclador al centro y Deck B a la derecha; modo 4 platos con A/C a la izquierda y B/D a la derecha, conmutable sin cortar el audio.
+- [ ] Carga por selector de archivos, arrastrar y soltar y carpeta completa; formatos MP3, WAV, FLAC, M4A y OGG.
+- [ ] Controles por deck: play, cue, pausa con fade-out suave, pitch, sync, loop, hot cues, seek y visualización de tiempo.
+- [ ] Waveform por deck con playhead, cues, zoom y colores del tema; reloj de pista y BPM.
+- [ ] Mezclador: ganancia, EQ de 3 bandas, filtro/ColorFX, crossfader con curva, master, PFL/cue separado, vúmetros y mute del master conservando la preescucha.
+- [ ] Preescucha por audífonos con `setSinkId` cuando el navegador lo admite; si no, guía clara y salida predeterminada.
+- [ ] Pads, loops y una selección de efectos locales; 8 hot cues por deck.
+- [ ] Grabación del master con nombre de archivo, duración y descarga segura con enlace de respaldo si el navegador bloquea el guardado.
+- [ ] Safety Lock para no descargar por accidente un deck al aire y pista de respaldo continua generada localmente.
+- [ ] Autoguardado de sesión y restauración tras recargar (pistas, posiciones, BPM, crossfader y estado de Automix), con opción Restaurar / Descartar.
+- [ ] Pista de demostración generada en el navegador para probar la cabina sin depender de música con derechos.
+
+### 3. Biblioteca
+
+- [ ] Recientes, crates/favoritos, búsqueda inmediata, orden por BPM, duración y A-Z.
+- [ ] Metadatos editables: título, artista, género, BPM (tap y edición), tonalidad musical, Camelot, estrellas, color y bloqueo de borrado.
+- [ ] Indicador de compatibilidad armónica y diferencia de BPM contra el deck activo.
+- [ ] Carátula de la pista o portada procedural; el plato gira con la carátula.
+- [ ] Filtros rápidos y reglas de color; la construcción avanzada de «Filter Folders» queda para una fase posterior.
+- [ ] Persistencia local en IndexedDB; los metadatos, cues, crates y preferencias se sincronizan con Enter Cloud al iniciar sesión.
+- [ ] Carga de carpetas USB mediante el selector del sistema, con reconexión recordada cuando el navegador lo permita.
+
+### 4. Hardware
+
+- [ ] Detección Web MIDI al conectar y desconectar la controladora.
+- [ ] Perfil Numark DJ2GO2 Touch: play, cue, sync, pitch, faders, crossfader, jog, pads, browse, load y actualización de LEDs cuando el controlador lo admita.
+- [ ] Aprendizaje MIDI genérico para asignar controles de otras marcas; los 13 perfiles preconfigurados no se incluyen en esta entrega.
+- [ ] Fallback de teclado y ratón, con avisos de permiso y de controlador no detectado.
+
+### 5. DJ Monkey AI
+
+- [ ] Botón flotante con la imagen adjunta y panel de chat local.
+- [ ] Recomendaciones por BPM y Camelot, sugerencias de mezcla, explicación de compatibilidad y ayuda de la cabina sin llamadas externas.
+- [ ] Varios chats, historial local y transcripción visible.
+- [ ] Voces locales del dispositivo (selección de tono y velocidad), con aviso de que salen por la salida predeterminada.
+- [ ] Portadas y visuales procedurales locales; no generación por modelo.
+
+### 6. Show y proyección
+
+- [ ] Ventana `/show` sincronizada por `BroadcastChannel` para una segunda pantalla, con respaldo en modal a pantalla completa si el navegador bloquea ventanas.
+- [ ] Escenario visual con portada, datos de pista, visual reactivo al audio, BPM y Fade to Black.
+- [ ] Botonera por deck para abrir el show y elegir qué deck proyectar.
+- [ ] Cola **Ask The DJ QR** con página de invitado, código QR real y solicitudes en vivo en Enter Cloud; requiere internet. Las solicitudes se pueden enviar al explorador, cargar en Deck A/B o descartar.
+- [ ] Consola **DMX512** con 4 escenas, dimmer reactivo al beat y conexión Web Serial a una interfaz USB-DMX cuando el navegador y el equipo lo permitan; si no hay interfaz, se muestra «no conectada» sin simular salida.
+- [ ] La mezcla de dos videos locales y la cámara en vivo quedan fuera de esta entrega; el show usa portada y visuales procedurales con audio reactivo.
+
+### 7. Administración e Ingresos
+
+- [ ] Panel exclusivo para Dueño/Administrador: cuentas, correo, nombre, edad, sexo, rol, cuota visual, última conexión, dispositivo y modo online/offline.
+- [ ] Promover o retirar administradores; el Dueño no puede degradarse a sí mismo y no existe auto-promoción.
+- [ ] Invitación de administradores por correo registrada en la nube, aplicada al crear la cuenta; sin envío de correo.
+- [ ] **Ingresos:** registro de inicios de sesión y sesiones offline, con cola de sincronización al recuperar la red.
+- [ ] La franja roja de Ingresos se muestra solo al Dueño/Administrador. Cada usuario ve únicamente su propio historial de acceso. Nunca se muestran correos, edades o sexo de otras cuentas a un usuario normal.
+- [ ] Aviso de actualización opt-in y recordatorio semestral del administrador con prueba y reinicio de ciclo.
+
+### 8. Instalación, offline y datos
+
+- [ ] Manifest, iconos, botón de instalación y pantalla de instrucciones para Chrome/Edge/Safari.
+- [ ] Shell de la aplicación cacheado; tras la primera carga, la cabina y la biblioteca local funcionan sin internet.
+- [ ] Cola de cambios pendientes, indicador y sincronización manual al volver la conexión.
+- [ ] YouTube, nube y QR muestran un estado sin conexión claro y no fingen éxito.
+- [ ] Descargas con respaldo visible y copia al portapapeles cuando el navegador bloquea el guardado automático.
+- [ ] Los archivos de audio nunca se envían a la nube; solo metadatos, cues, crates y preferencias.
+- [ ] Permisos de fila: cada usuario accede a sus datos; el Dueño/Administrador accede a cuentas e Ingresos; el modo local no accede a datos privados.
+
+### 9. Identidad y accesibilidad
+
+- [ ] Tema dual estricto, sin fondos oscuros residuales en Luz de Día ni fondos blancos en Luz Nocturna, incluidos los canvas de ondas.
+- [ ] Tipografía local licenciada: Outfit para títulos, Plus Jakarta Sans para controles y JetBrains Mono con números tabulares para BPM, relojes y telemetría; IBM Plex queda como respaldo local.
+- [ ] Layout responsive de escritorio a tablet y móvil, objetivos táctiles de al menos 44 px, foco visible y contraste AA.
+- [ ] Iconos lucide, sin emojis y sin tarjetas anidadas innecesarias.
+- [ ] La app es privada y no indexable; la puerta de acceso y `/show` no se publican en buscadores.
+
+## Primera vista previa
+
+La primera vista mostrará la puerta de acceso de Menahem Pro DJ Programs y, al entrar en modo local, la cabina de 2 platos con una pista de demostración generada en el navegador: waveform, mixer, biblioteca de muestra, cambio Luz Nocturna / Luz de Día, reloj, timer, Safety Lock y el botón de DJ Monkey AI con la imagen adjunta. Ingresos y Nube aparecerán bloqueados con un estado honesto de «inicia sesión para conectar», sin datos falsos.
+
+Después de esa notificación se completan la autenticación real, Enter Cloud, el panel de administración, Ingresos, la sincronización, la cola QR, el DMX, la PWA y la verificación final.
+
+## Fuera de alcance de esta entrega
+
+- Firebase, Firestore y despliegue de reglas; Electron `.exe`/`.dmg`; Capacitor Android/iOS; servidor Express/WebSocket; SSR autenticado y Server Actions.
+- Spotify y cualquier integración con su API.
+- Pagos con Stripe o cobros reales.
+- Almacenamiento real de 2 TB / 500 GB y subida de audio completo a la nube.
+- Separación real de stems por inteligencia artificial.
+- Catálogo completo de 40+ efectos y perfiles preconfigurados de 13 marcas de controladoras.
+- Audio de YouTube procesado por el mixer, EQ o preescucha.
+- Voz de DJ Monkey AI aislada físicamente en los audífonos.
+- Envío de correos transaccionales y videollamadas.
+- Mezcla de dos videos locales, cámara en vivo y crossfader de video.
+
+## Verificación
+
+- [ ] `lint`, `typecheck`, pruebas y build estático sin errores.
+- [ ] Prueba real de mezcla con la pista demo y con un archivo local: play, pausa con fade, cue, crossfader, EQ, grabación y restauración de sesión.
+- [ ] Verificación de permisos: un usuario normal no puede leer cuentas ajenas ni Ingresos; el Dueño sí; el modo local no accede a la nube.
+- [ ] Verificación de que ningún secreto ni clave privada llega al cliente.
+- [ ] Revisión de la consola del preview y de los estados sin conexión, sin micrófono, sin MIDI y sin DMX.
+- [ ] Revisión de la puerta de acceso y de la cabina en Luz Nocturna y Luz de Día.
+
+## Supuestos no bloqueantes
+
+- La app es de un solo idioma: castellano.
+- El Dueño usará su cuenta de Enter Cloud con `djmenabenzaquen@gmail.com`; el rol se asigna de forma controlada al registrarse.
+- La primera cuenta con ese correo recibirá el rol de Dueño; no se crean cuentas ni contraseñas por el agente.
+- La imagen adjunta se tratará como avatar de DJ Monkey AI y se adaptará a ambos temas.
+- El proyecto conserva la estrategia estática del template y no introduce un servidor propio.

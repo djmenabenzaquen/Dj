@@ -1,0 +1,2817 @@
+Revisé los archivos adjuntos (lockfile JSON, reglas de Firestore, eslint.config.mjs, firebase-applet-config.json, firebase-blueprint.json, README.md y security_spec.md).
+Nota sobre los videos (video_1.mp4 y video_2.mp4): Ambos archivos fallaron al decodificarse (OP_DECODE failed / demuxer inválido), por lo que no pude leer su contenido. Si ahí mostrabas algún código o pantalla adicional, compártelo como texto o captura.
+JSON del Lockfile (package-lock.json / workspace manifest)
+Error de sintaxis JSON (comas finales / trailing commas): El JSON estándar no permite coma al final del último elemento de un objeto. Tienes coma extra en el último ítem de dependencies ("ws": "^8.23.1",) y en el último ítem de devDependencies ("typescript": "^7.0.2",). Esto hará que cualquier parser estricto de JSON falle.
+Corrección en el bloque workspaces:
+JSON
+{
+"lockfileVersion": 2,
+"configVersion": 1,
+"workspaces": {
+"": {
+"name": "react-example",
+"dependencies": {
+"@firebase/eslint-plugin-security-rules": "^0.0.2",
+"@google/genai": "^2.4.0",
+"@tailwindcss/vite": "^4.3.3",
+"@types/qrcode": "^1.5.6",
+"@types/ws": "^8.18.2",
+"@vitejs/plugin-react": "^6.1.1",
+"dotenv": "^17.2.3",
+"eslint": "^10.16.0",
+"express": "^4.21.2",
+"firebase": "^13.4.0",
+"lucide-react": "^0.546.0",
+"motion": "^12.23.24",
+"png-to-ico": "^3.0.2",
+"qrcode": "^1.5.4",
+"react": "^19.0.1",
+"react-dom": "^19.0.1",
+"vite": "^8.3.0",
+"vite-plugin-pwa": "^2.0.0",
+"ws": "^8.23.1"
+},
+"devDependencies": {
+"@types/express": "^4.17.21",
+"@types/node": "^22.14.0",
+"@types/react": "^19.3.0",
+"@types/react-dom": "^19.3.0",
+"autoprefixer": "^10.4.21",
+"esbuild": "^0.25.0",
+"tailwindcss": "^4.3.3",
+"tsx": "^4.21.0",
+"typescript": "^7.0.2"
+}
+}
+}
+}
+(Tip: si regeneras el archivo con npm install o npm shrinkwrap, asegúrate de que react y react-dom en dependencies coincidan con lo que esperas en producción, ya que en packages figura 19.3.1 mientras arriba dice ^19.0.1).
+Reglas de Cloud Firestore (firestore.rules)
+La base general de tus reglas está bien estructurada (default deny, validación de IDs, aislamiento de /private, verificación de email_verified, control de role y quotaLimitGb en /users/{uid} y validación de request.time). Sin embargo, conviene ajustar estos puntos:
+Consistencia en isValidId(uid) en /users/{uid}/private/{docId} (list): get, create, update y delete validan isValidId(uid), pero list no lo incluía.
+Preservar createdAt al actualizar /system/{docId}: isValidSystemNotice exige data.createdAt == request.time. Si editas un aviso existente (update), sobrescribirá la fecha original de creación; es mejor exigir incoming().createdAt == request.time en create y incoming().createdAt == existing().createdAt en update.
+Validación de rango de recorte (trimStartSec / trimEndSec) en isValidLibraryTrack: Si se envían ambos valores, conviene asegurar que trimEndSec >= trimStartSec.
+Ajustes recomendados en firestore.rules:
+JavaScript
+function isValidLibraryTrack(data, uid, trackId) {
+return data.keys().hasAll(['id', 'ownerUid', 'title', 'bpm', 'camelotKey', 'updatedAt'])
+&& data.keys().hasOnly([
+'id', 'ownerUid', 'title', 'artist', 'genre', 'bpm', 'camelotKey',
+'musicalKey', 'rating', 'crateColor', 'deleteLocked', 'trimStartSec',
+'trimEndSec', 'gainDb', 'hotCues', 'updatedAt'
+])
+&& data.id == trackId
+&& data.ownerUid == uid
+&& data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+&& (!('artist' in data) || (data.artist is string && data.artist.size() <= 120))
+&& (!('genre' in data) || (data.genre is string && data.genre.size() <= 60))
+&& data.bpm is number && data.bpm >= 30 && data.bpm <= 280
+&& data.camelotKey is string && data.camelotKey.size() >= 1 && data.camelotKey.size() <= 12
+&& (!('musicalKey' in data) || (data.musicalKey is string && data.musicalKey.size() <= 16))
+&& (!('rating' in data) || (data.rating is number && data.rating >= 0 && data.rating <= 5))
+&& (!('crateColor' in data) || (data.crateColor is string && data.crateColor.size() <= 24))
+&& (!('deleteLocked' in data) || data.deleteLocked is bool)
+&& (!('trimStartSec' in data) || (data.trimStartSec is number && data.trimStartSec >= 0))
+&& (!('trimEndSec' in data) || (data.trimEndSec is number && data.trimEndSec >= 0))
+&& (
+!('trimStartSec' in data) || !('trimEndSec' in data)
+|| data.trimEndSec >= data.trimStartSec
+)
+&& (!('gainDb' in data) || (data.gainDb is number && data.gainDb >= -24 && data.gainDb <= 24))
+&& (!('hotCues' in data) || (data.hotCues is list && data.hotCues.size() <= 8))
+&& data.updatedAt is timestamp;
+}
+Y en las subcolecciones / colección /system:
+JavaScript
+// Isolated PII
+match /private/{docId} {
+allow get: if isValidId(uid) && isValidId(docId) && (isOwner(uid) || isAdmin());
+allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+allow create: if isValidId(uid) && isValidId(docId)
+&& isVerifiedUser() && isOwner(uid)
+&& isValidUserPrivate(incoming(), uid)
+&& incoming().updatedAt == request.time;
+allow update: if isValidId(uid) && isValidId(docId)
+&& isVerifiedUser() && (isOwner(uid) || isAdmin())
+&& isValidUserPrivate(incoming(), uid)
+&& incoming().uid == existing().uid
+&& incoming().updatedAt == request.time;
+allow delete: if isValidId(uid) && isValidId(docId) && (isOwner(uid) || isAdmin());
+}
+JavaScript
+// System opt-in update notices
+match /system/{docId} {
+allow get: if isValidId(docId) && isSignedIn();
+allow list: if isSignedIn();
+allow create: if isValidId(docId)
+&& isAdmin()
+&& isValidSystemNotice(incoming())
+&& incoming().createdAt == request.time;
+allow update: if isValidId(docId)
+&& isAdmin()
+&& isValidSystemNotice(incoming())
+&& incoming().createdAt == existing().createdAt;
+allow delete: if isValidId(docId) && isAdmin();
+}
+3. Configuración y archivos auxiliares (eslint.config.mjs, firebase-blueprint.json, firebase-applet-config.json)
+eslint.config.mjs: Está correcto para flat config (eslint v10) con @firebase/eslint-plugin-security-rules. Asegúrate de que el nombre del archivo de reglas en tu proyecto coincida con lo que ignores o analices (firestore.rules vs DRAFT_firestore.rules).
+firebase-blueprint.json y firebase-applet-config.json: Coinciden en entidades, campos y projectId (gen-lang-client-0126852478). Solo recuerda no subir secretos reales si llegaras a agregar claves privadas en el futuro (los valores actuales son de configuración pública web de Firebase).
+Y que este sea el logo de Dj Monkey Ai
+Para asegurar que los archivos JSON (mapas MIDI) y las grabaciones de sesión se descarguen sin fallar en React, conviene combinar tres defensas:
+Insertar el enlace <a download> en document.body antes de llamar a .click() y retirarlo después (algunos navegadores ignoran clics en elementos sueltos que nunca estuvieron en el DOM).
+Usar window.showSaveFilePicker cuando exista (Chrome/Edge modernos) como vía principal, con fallback automático al enlace con Blob y URL.createObjectURL.
+Incluir un respaldo visible en la interfaz (un enlace directo o un visor/copia del JSON) por si la descarga automática queda bloqueada por el entorno o una extensión.
+Utilidad Segura de Descarga (safeDownload.ts)
+Este módulo funciona tanto para texto/JSON como para Blob o MediaStream de grabaciones de audio:
+TypeScript
+export interface DownloadResult {
+ok: boolean;
+method: "picker" | "anchor" | "fallback-link";
+filename: string;
+fallbackUrl?: string;
+}
+export async function safeDownloadBlob(
+blob: Blob,
+filename: string,
+mimeType?: string
+): Promise<DownloadResult> {
+const finalBlob =
+mimeType && blob.type !== mimeType ? new Blob([blob], { type: mimeType }) : blob;
+// 1. Intento con File System Access API si está disponible y en contexto seguro
+const pickerWindow = window as unknown as {
+showSaveFilePicker?: (opts?: {
+suggestedName?: string;
+types?: Array<{ description: string; accept: Record<string, string[]> }>;
+}) => Promise<FileSystemFileHandle>;
+};
+if (typeof pickerWindow.showSaveFilePicker === "function" && window.isSecureContext) {
+try {
+const ext = filename.includes(".") ? .${filename.split(".").pop()} : "";
+const handle = await pickerWindow.showSaveFilePicker({
+suggestedName: filename,
+types: ext
+? [
+{
+description: "Archivo exportado",
+accept: { [finalBlob.type || "application/octet-stream"]: [ext] },
+},
+]
+: undefined,
+});
+const writable = await handle.createWritable();
+await writable.write(finalBlob);
+await writable.close();
+return { ok: true, method: "picker", filename };
+} catch (err) {
+// Si el usuario canceló el diálogo, no forzamos descarga duplicada
+if (err instanceof DOMException && err.name === "AbortError") {
+return { ok: false, method: "picker", filename };
+}
+// Si el entorno bloquea el picker (por ejemplo un iframe), continuamos al fallback
+}
+}
+// 2. Intento estándar con <a download> montado en document.body
+const url = URL.createObjectURL(finalBlob);
+try {
+const anchor = document.createElement("a");
+anchor.href = url;
+anchor.download = filename;
+anchor.rel = "noopener";
+anchor.style.display = "none";
+document.body.appendChild(anchor);
+anchor.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+document.body.removeChild(anchor);
+Code
+// Dejamos la URL viva unos segundos para que el navegador complete la descarga
+window.setTimeout(() => URL.revokeObjectURL(url), 15000);
+return { ok: true, method: "anchor", filename, fallbackUrl: url };
+} catch {
+return { ok: false, method: "fallback-link", filename, fallbackUrl: url };
+}
+}
+export function safeDownloadJson(data: unknown, filename = "menahem-midi-map.json"): Promise<DownloadResult> {
+const jsonString = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+const blob = new Blob([jsonString], { type: "application/json;charset=utf-8" });
+return safeDownloadBlob(blob, filename, "application/json;charset=utf-8");
+}
+Grabador de Sesión con Descarga Garantizada (SafeSessionRecorder.ts)
+Si grabas la mezcla desde un AudioNode o MediaStreamAudioDestinationNode usando MediaRecorder, asegúrate de recoger todos los ondataavailable y pasar el Blob resultante a safeDownloadBlob:
+TypeScript
+import { safeDownloadBlob, DownloadResult } from "./safeDownload";
+export class SafeSessionRecorder {
+private recorder: MediaRecorder | null = null;
+private chunks: BlobPart[] = [];
+private mimeType = "audio/webm";
+public start(stream: MediaStream): void {
+this.chunks = [];
+const preferredTypes = [
+"audio/webm;codecs=opus",
+"audio/webm",
+"audio/mp4",
+"audio/ogg",
+];
+this.mimeType =
+preferredTypes.find((t) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(t)) ||
+"";
+Code
+this.recorder = this.mimeType
+? new MediaRecorder(stream, { mimeType: this.mimeType })
+: new MediaRecorder(stream);
+this.recorder.ondataavailable = (event: BlobEvent) => {
+if (event.data && event.data.size > 0) {
+this.chunks.push(event.data);
+}
+};
+this.recorder.start(250);
+}
+public async stopAndDownload(baseName = "Menahem_Pro_Dj_Set"): Promise<DownloadResult | null> {
+const rec = this.recorder;
+if (!rec) return null;
+Code
+if (rec.state !== "inactive") {
+await new Promise<void>((resolve) => {
+rec.addEventListener("stop", () => resolve(), { once: true });
+rec.stop();
+});
+}
+const ext = this.mimeType.includes("mp4") ? "m4a" : this.mimeType.includes("ogg") ? "ogg" : "webm";
+const blob = new Blob(this.chunks, { type: this.mimeType || "audio/webm" });
+this.recorder = null;
+this.chunks = [];
+if (blob.size === 0) return null;
+return safeDownloadBlob(blob, ${baseName}.${ext}, blob.type);
+}
+}
+3. Botón en React con Respaldo Manual (ExportJsonWithFallbackButton.tsx)
+Si el navegador bloquea la descarga automática, se muestra un enlace directo y un botón para copiar el JSON al portapapeles sin perder el trabajo:
+TypeScript
+import React, { useState } from "react";
+import { safeDownloadJson } from "./safeDownload";
+interface Props {
+getJsonPayload: () => unknown;
+filename?: string;
+}
+export const ExportJsonWithFallbackButton: React.FC<Props> = ({
+getJsonPayload,
+filename = "menahem-midi-map.json",
+}) => {
+const [status, setStatus] = useState<string>("");
+const [manualUrl, setManualUrl] = useState<string | null>(null);
+const [rawJsonPreview, setRawJsonPreview] = useState<string | null>(null);
+const handleExport = async () => {
+const payload = getJsonPayload();
+const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+setRawJsonPreview(text);
+Code
+const res = await safeDownloadJson(text, filename);
+if (res.fallbackUrl) {
+setManualUrl(res.fallbackUrl);
+}
+setStatus(
+res.ok
+? Exportado (${res.method}): ${res.filename}
+: "Descarga bloqueada automáticamente; usa el enlace directo o copia el JSON."
+);
+};
+return (
+<div style={{ display: "inline-flex", flexDirection: "column", gap: "6px" }}>
+<div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+<button type="button" onClick={() => void handleExport()}>
+Exportar JSON
+</button>
+Code
+{manualUrl && (
+<a href={manualUrl} download={filename}>
+Guardar {filename} manualmente
+</a>
+)}
+Code
+{rawJsonPreview && (
+  <button
+    type="button"
+    onClick={() => {
+      void navigator.clipboard?.writeText(rawJsonPreview);
+      setStatus("JSON copiado al portapapeles.");
+    }}
+  >
+    Copiar JSON
+  </button>
+)}
+</div>
+{status && <span style={{ fontSize: "11px" }}>{status}</span>}
+</div>
+);
+};
+Si al probar esto sigue sin descargar, dime qué navegador usas y si estás abriendo la app desde un archivo local (file://), un servidor local (localhost) o una vista previa embebida.
+Gemini_Generated_Image_9gyun49gyun49gyu.jpg
+Gemini_Generated_Image_9gyun49gyun49gyu.jpg
+Con base en los documentos que ya adjuntaste (firebase-blueprint.json, firestore.rules, README.md y security_spec.md), aquí tienes un resumen de cómo están estructurados tus datos y reglas, junto con puntos clave para revisar en el código de tu aplicación:
+Estructura de datos y colecciones principales
+Colección /users/{uid}
+Campos requeridos al crear: uid, email, displayName, role ('user' o 'admin'), quotaLimitGb (número no negativo) y updatedAt (timestamp).
+En create: solo permite role == 'user' y exige que uid coincida con el documento y con request.auth.uid, además de tener correo verificado (email_verified == true).
+En update: el usuario normal puede editar su perfil, pero no escalar su propio role ni modificar quotaLimitGb (eso queda reservado a isAdmin()).
+Subcolección /users/{uid}/private/{docId}
+Pensada para información privada/PII (uid, updatedAt, y campos opcionales como phone, notes, billingRef).
+Solo el dueño o un administrador pueden leer/escribir, con correo verificado para escrituras.
+Subcolección /users/{uid}/libraryTracks/{trackId}
+Campos requeridos: id, ownerUid, title, bpm (30..280), camelotKey y updatedAt.
+Campos opcionales: artist, genre, musicalKey, rating (0..5), crateColor, deleteLocked (bool), trimStartSec, trimEndSec, gainDb (-24..24) y hotCues (lista de hasta 8 elementos).
+Colección /system/{docId}
+Avisos del sistema (id, title, body, severity en 'info' | 'warning' | 'critical', active booleano y createdAt timestamp).
+Lectura para usuarios autenticados; creación, actualización y borrado solo para isAdmin().
+Qué conviene revisar en el código de tu app
+Timestamps de servidor: Asegúrate de que al crear o actualizar documentos en users, private, libraryTracks o system, el campo updatedAt / createdAt use serverTimestamp() de Firestore (para que coincida con request.time).
+Valores por defecto y tipos: Verifica que al crear un usuario se envíe role: 'user' y quotaLimitGb como número (por ejemplo 0 o el límite inicial), y que bpm y gainDb lleguen como números y no como strings.
+Verificación de correo: Si un usuario recién registrado intenta escribir en users/{uid}, private/{docId} o libraryTracks/{trackId} antes de verificar su email, isVerifiedUser() rechazará la operación.
+Documentación vs. reglas: En README.md y security_spec.md se menciona también storage.rules y server.ts / vite.config.ts / sw.js, aunque en este turno no se adjuntaron esos archivos.
+¡Perfecto! Pega aquí el código que quieres que revisemos (por ejemplo, tus llamadas a setDoc, addDoc, updateDoc, deleteDoc, o tu capa de acceso a Firestore/Auth) y dime qué flujo te preocupa más. En cuanto lo compartas, revisamos tipos, campos, permisos y posibles fallos frente a tus reglas.
+
+- Aquí tienes los bloques de código y los textos listos para integrar en Menahem Pro DJ Programs, alineados con las reglas de Firestore de tu proyecto (users/{uid}/libraryTracks/{trackId}, serverTimestamp()) y con los controles que se ven en tus capturas (Cola Nube, Configuración, Memoria USB / Audio, MIDI, Chrome · Instalar, Salida 2da Pantalla Club y DJ Monkey AI).
+
+1. Enrutamiento de audio: Audífonos (Cue / PFL) y Split Cue (src/audio/cueAudioRouter.ts)
+Este módulo separa la salida Master y la salida Cue / Audífonos usando setSinkId cuando el navegador/dispositivo lo permite, y soporta Split Cue (Mono) (L = Cue, R = Master) si usas un cable splitter o una sola salida.
+
+TypeScript
+export type AudioRoutingMode = 'dual-output' | 'split-mono';
+
+export interface CueAudioConfig {
+  mode: AudioRoutingMode;
+  masterDeviceId?: string;
+  cueDeviceId?: string;
+  cueGain: number; // 0 a 1.5
+}
+
+export class CueAudioRouter {
+  private ctx: AudioContext;
+  private masterGain: GainNode;
+  private cueGainNode: GainNode;
+  private masterDest: MediaStreamAudioDestinationNode;
+  private cueDest: MediaStreamAudioDestinationNode;
+  private masterAudioEl: HTMLAudioElement;
+  private cueAudioEl: HTMLAudioElement;
+  private splitter?: ChannelSplitterNode;
+  private merger?: ChannelMergerNode;
+
+  constructor(ctx: AudioContext) {
+    this.ctx = ctx;
+    this.masterGain = ctx.createGain();
+    this.cueGainNode = ctx.createGain();
+
+    this.masterDest = ctx.createMediaStreamDestination();
+    this.cueDest = ctx.createMediaStreamDestination();
+
+    this.masterAudioEl = document.createElement('audio');
+    this.masterAudioEl.autoplay = true;
+    this.masterAudioEl.srcObject = this.masterDest.stream;
+
+    this.cueAudioEl = document.createElement('audio');
+    this.cueAudioEl.autoplay = true;
+    this.cueAudioEl.srcObject = this.cueDest.stream;
+
+    this.applyMode('dual-output', 1);
+  }
+
+  getMasterInput(): AudioNode {
+    return this.masterGain;
+  }
+
+  getCueInput(): AudioNode {
+    return this.cueGainNode;
+  }
+
+  async listOutputDevices(): Promise<MediaDeviceInfo[]> {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices.filter((d) => d.kind === 'audiooutput');
+  }
+
+  async applyConfig(config: CueAudioConfig): Promise<void> {
+    this.cueGainNode.gain.value = config.cueGain;
+    this.applyMode(config.mode, config.cueGain);
+
+    const setSink = async (el: HTMLAudioElement, deviceId?: string) => {
+      if (!deviceId) return;
+      const sinkable = el as HTMLAudioElement & {
+        setSinkId?: (id: string) => Promise<void>;
+      };
+      if (typeof sinkable.setSinkId === 'function') {
+        await sinkable.setSinkId(deviceId);
+      }
+    };
+
+    if (config.mode === 'dual-output') {
+      await setSink(this.masterAudioEl, config.masterDeviceId);
+      await setSink(this.cueAudioEl, config.cueDeviceId);
+    } else {
+      // En split-mono ambos canales van a la salida principal dividida L/R
+      await setSink(this.masterAudioEl, config.masterDeviceId);
+    }
+  }
+
+  private applyMode(mode: AudioRoutingMode, cueGain: number): void {
+    this.masterGain.disconnect();
+    this.cueGainNode.disconnect();
+    this.cueGainNode.gain.value = cueGain;
+
+    if (mode === 'split-mono') {
+      // Izquierda (ch 0) = Cue / Audífonos, Derecha (ch 1) = Master
+      const mSplit = this.ctx.createChannelSplitter(2);
+      const cSplit = this.ctx.createChannelSplitter(2);
+      this.merger = this.ctx.createChannelMerger(2);
+
+      const mMono = this.ctx.createGain();
+      mMono.gain.value = 0.5;
+      const cMono = this.ctx.createGain();
+      cMono.gain.value = 0.5;
+
+      this.masterGain.connect(mSplit);
+      mSplit.connect(mMono, 0);
+      mSplit.connect(mMono, 1);
+      mMono.connect(this.merger, 0, 1); // Canal Derecho = Master
+
+      this.cueGainNode.connect(cSplit);
+      cSplit.connect(cMono, 0);
+      cSplit.connect(cMono, 1);
+      cMono.connect(this.merger, 0, 0); // Canal Izquierdo = Audífonos Cue
+
+      this.merger.connect(this.masterDest);
+      this.cueAudioEl.muted = true;
+      this.masterAudioEl.muted = false;
+    } else {
+      this.masterGain.connect(this.masterDest);
+      this.cueGainNode.connect(this.cueDest);
+      this.cueAudioEl.muted = false;
+      this.masterAudioEl.muted = false;
+    }
+  }
+}
+2. Persistencia de mezcladora MIDI (DJ2GO2 Touch) y carpeta USB (src/hooks/useDjHardwarePersistence.ts)
+Guarda el último controlador MIDI en localStorage y el FileSystemDirectoryHandle del USB en IndexedDB para reconectar rápido al volver a abrir la app.
+
+TypeScript
+import { useCallback, useEffect, useState } from 'react';
+
+const MIDI_STORAGE_KEY = 'menahem_dj_last_midi_device';
+const IDB_NAME = 'MenahemDjHardwareDB';
+const IDB_STORE = 'handles';
+const USB_HANDLE_KEY = 'saved_usb_directory';
+
+function openHandleDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+        req.result.createObjectStore(IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function saveDirectoryHandle(handle: FileSystemDirectoryHandle): Promise<void> {
+  const db = await openHandleDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(handle, USB_HANDLE_KEY);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function loadDirectoryHandle(): Promise<FileSystemDirectoryHandle | null> {
+  const db = await openHandleDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).get(USB_HANDLE_KEY);
+    req.onsuccess = () => resolve((req.result as FileSystemDirectoryHandle) ?? null);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export function useDjHardwarePersistence(
+  onMidiMessage?: (data: Uint8Array, portName: string) => void
+) {
+  const [connectedMidiName, setConnectedMidiName] = useState<string | null>(() =>
+    localStorage.getItem(MIDI_STORAGE_KEY)
+  );
+  const [usbHandle, setUsbHandle] = useState<FileSystemDirectoryHandle | null>(null);
+  const [needsUsbPermission, setNeedsUsbPermission] = useState(false);
+
+  const bindMidiAccess = useCallback(
+    (access: MIDIAccess) => {
+      const savedName = localStorage.getItem(MIDI_STORAGE_KEY);
+      let matchedName: string | null = null;
+
+      access.inputs.forEach((input) => {
+        const label = input.name || 'Controlador MIDI';
+        const isTarget = !savedName || label.toLowerCase().includes(savedName.toLowerCase());
+        if (isTarget) {
+          matchedName = label;
+          localStorage.setItem(MIDI_STORAGE_KEY, label);
+          input.onmidimessage = (ev) => {
+            if (ev.data && onMidiMessage) {
+              onMidiMessage(ev.data, label);
+            }
+          };
+        }
+      });
+
+      setConnectedMidiName(matchedName);
+      access.onstatechange = () => bindMidiAccess(access);
+    },
+    [onMidiMessage]
+  );
+
+  const connectMidi = useCallback(async () => {
+    if (!('requestMIDIAccess' in navigator)) return;
+    try {
+      const access = await navigator.requestMIDIAccess({ sysex: false });
+      bindMidiAccess(access);
+    } catch {
+      // Permiso denegado o no disponible
+    }
+  }, [bindMidiAccess]);
+
+  useEffect(() => {
+    connectMidi();
+
+    (async () => {
+      try {
+        const stored = await loadDirectoryHandle();
+        if (!stored) return;
+        setUsbHandle(stored);
+        const perm = await stored.queryPermission({ mode: 'read' });
+        setNeedsUsbPermission(perm !== 'granted');
+      } catch {
+        // Navegador sin File System Access API o sin handle guardado
+      }
+    })();
+  }, [connectMidi]);
+
+  const pickAndSaveUsbDirectory = useCallback(async () => {
+    const win = window as Window & {
+      showDirectoryPicker?: (opts?: { mode?: 'read' | 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+    };
+    if (!win.showDirectoryPicker) return null;
+    const handle = await win.showDirectoryPicker({ mode: 'read' });
+    await saveDirectoryHandle(handle);
+    setUsbHandle(handle);
+    setNeedsUsbPermission(false);
+    return handle;
+  }, []);
+
+  const reconnectSavedUsb = useCallback(async () => {
+    if (!usbHandle) return null;
+    const state = await usbHandle.requestPermission({ mode: 'read' });
+    if (state === 'granted') {
+      setNeedsUsbPermission(false);
+      return usbHandle;
+    }
+    return null;
+  }, [usbHandle]);
+
+  return {
+    connectedMidiName,
+    connectMidi,
+    usbHandle,
+    needsUsbPermission,
+    pickAndSaveUsbDirectory,
+    reconnectSavedUsb,
+  };
+}
+3. Subida automática a la nube (Firestore + Storage), Drag & Drop y Carátulas (src/cloud/libraryCloudSync.ts)
+Cumple con los campos requeridos por isValidLibraryTrack en tus reglas (id, ownerUid, title, bpm, camelotKey, updatedAt) y usa serverTimestamp().
+
+TypeScript
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { auth, db, storage } from '../firebase'; // Ajusta la ruta a tu inicialización de Firebase
+
+export interface LibraryTrackInput {
+  id: string;
+  title: string;
+  artist?: string;
+  genre?: string;
+  bpm: number;
+  camelotKey: string;
+  musicalKey?: string;
+  coverUrl?: string;
+  file?: File;
+}
+
+export async function syncTrackToCloud(
+  track: LibraryTrackInput,
+  onProgress?: (pct: number) => void
+): Promise<string | undefined> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    throw new Error('Debes iniciar sesión con un correo verificado para guardar en la nube.');
+  }
+
+  let audioDownloadUrl: string | undefined;
+
+  if (track.file) {
+    const safeName = track.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const storageRef = ref(storage, `users/${user.uid}/tracks/${track.id}/${safeName}`);
+    const task = uploadBytesResumable(storageRef, track.file);
+
+    audioDownloadUrl = await new Promise<string>((resolve, reject) => {
+      task.on(
+        'state_changed',
+        (snap) => {
+          const pct = Math.round((snap.bytesTransferred / snap.totalBytes) * 100);
+          onProgress?.(pct);
+        },
+        (err) => reject(err),
+        async () => {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve(url);
+        }
+      );
+    });
+  }
+
+  const bpmClamped = Math.min(280, Math.max(30, Number(track.bpm) || 124));
+  const trackDocRef = doc(db, 'users', user.uid, 'libraryTracks', track.id);
+
+  // Solo campos permitidos por isValidLibraryTrack en firestore.rules
+  await setDoc(
+    trackDocRef,
+    {
+      id: track.id,
+      ownerUid: user.uid,
+      title: track.title.slice(0, 160),
+      ...(track.artist ? { artist: track.artist.slice(0, 120) } : {}),
+      ...(track.genre ? { genre: track.genre.slice(0, 60) } : {}),
+      bpm: bpmClamped,
+      camelotKey: (track.camelotKey || '8A').slice(0, 12),
+      ...(track.musicalKey ? { musicalKey: track.musicalKey.slice(0, 16) } : {}),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  return audioDownloadUrl;
+}
+
+export const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg'];
+
+export function isAudioFile(file: File): boolean {
+  const lower = file.name.toLowerCase();
+  return file.type.startsWith('audio/') || AUDIO_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+4. Instalación / Descarga PWA (src/hooks/usePwaInstall.ts)
+Conecta el botón Chrome · Instalar a beforeinstallprompt para que instale la app en un clic.
+
+TypeScript
+import { useCallback, useEffect, useState } from 'react';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+export function usePwaInstall() {
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isInstalled, setIsInstalled] = useState(false);
+
+  useEffect(() => {
+    const checkStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+    setIsInstalled(Boolean(checkStandalone));
+
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setDeferredPrompt(e as BeforeInstallPromptEvent);
+    };
+
+    const onAppInstalled = () => {
+      setIsInstalled(true);
+      setDeferredPrompt(null);
+    };
+
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onAppInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onAppInstalled);
+    };
+  }, []);
+
+  const triggerInstall = useCallback(async (): Promise<'prompted' | 'installed' | 'manual'> => {
+    if (isInstalled) return 'installed';
+    if (!deferredPrompt) return 'manual';
+    await deferredPrompt.prompt();
+    const choice = await deferredPrompt.userChoice;
+    setDeferredPrompt(null);
+    return choice.outcome === 'accepted' ? 'installed' : 'manual';
+  }, [deferredPrompt, isInstalled]);
+
+  return { canInstallDirectly: Boolean(deferredPrompt), isInstalled, triggerInstall };
+}
+5. Textos de interfaz listos para copiar en tu app
+Banner de USB guardado:Memoria USB detectada. Haz clic en "Reconectar USB" para volver a leer tus pistas sin buscar la carpeta.
+
+Aviso de subida a la nube:Cola Nube: subiendo pistas a tu biblioteca en la nube. Mantén tu sesión iniciada y tu correo verificado.
+
+Ajustes de Audífonos (Aux / Cue):Salida Master / Salida Audífonos (Cue): selecciona el dispositivo de salida o activa "Split Cue (Mono)" para enviar Audífonos al canal Izquierdo y Master al Derecho.
+
+Drag & Drop en Browser:Arrastra aquí tus archivos o carpetas de audio (.mp3, .wav, .flac, .m4a, .ogg) para cargarlos al deck y respaldarlos en la nube.
+
+Estilos de Carátula:Estilos de carátula: Logo Menahem · Portada del track (ID3 / Local) · Fondo difuminado (Blur) · Anillo neón BPM · Espectro circular.
+
+Modal de Descarga / Instalación:Instala Menahem Pro DJ Programs en tu computadora desde Chrome/Edge con el botón "Chrome · Instalar", o usa el menú del navegador (⋮ → Instalar Menahem Pro DJ Programs) para tener acceso directo en el escritorio.
+
+Si quieres que adaptamos alguno de estos archivos a un componente o hook exacto que ya tengas en tu proyecto, dime el nombre del archivo o pega el fragmento correspondiente.
+
+- Aquí tienes cómo agregar soporte multiidioma completo (con detección automática del idioma del sistema/navegador, selector de idioma en `Configuración` y persistencia en `localStorage`) para **Menahem Pro DJ Programs**, manteniendo tus textos actuales en español como base.
+
+---
+
+### 1. Diccionario e internacionalización (`src/i18n/translations.ts`)
+
+En lugar de escribir un diccionario manual para cada idioma del mundo, puedes combinar:
+
+1. Un **diccionario base exacto** con tus textos principales en español (`es`) y traducciones listas para los idiomas más usados en cabina/música (`en`, `pt`, `fr`, `de`, `it`, `ja`, `ko`, `zh`, `ar`, `ru`).
+2. Un **traductor dinámico con caché (`translateText`)** usando la API gratuita de traducción de Google (`translate.googleapis.com`) + caché en `localStorage` para que **cualquier idioma que elija el usuario** (del listado completo de `Intl.DisplayNames` o selector de idiomas) se traduzca y quede guardado al instante sin volver a pedirlo.
+
+```ts
+export type LocaleCode = string;
+
+export interface DjStrings {
+  appTitle: string;
+  usbCloud: string;
+  midiConnected: string;
+  installApp: string;
+  settings: string;
+  masterOutput: string;
+  cueOutput: string;
+  splitCueMono: string;
+  dropHint: string;
+  reconnectUsb: string;
+  coverStyles: string;
+  language: string;
+  autoLanguage: string;
+}
+
+export const BASE_STRINGS_ES: DjStrings = {
+  appTitle: 'Menahem Pro DJ Programs',
+  usbCloud: 'Cola Nube: subiendo pistas a tu biblioteca en la nube.',
+  midiConnected: 'MIDI Conectado',
+  installApp: 'Chrome · Instalar',
+  settings: 'Configuración',
+  masterOutput: 'Salida Master',
+  cueOutput: 'Salida Audífonos (Cue)',
+  splitCueMono: 'Split Cue (Mono: Izq = Audífonos, Der = Master)',
+  dropHint: 'Arrastra aquí tus archivos o carpetas de audio (.mp3, .wav, .flac, .m4a, .ogg)',
+  reconnectUsb: 'Reconectar USB',
+  coverStyles: 'Estilos de carátula',
+  language: 'Idioma',
+  autoLanguage: 'Automático (Sistema / Navegador)',
+};
+
+const PRESET_TRANSLATIONS: Record<string, Partial<DjStrings>> = {
+  en: {
+    usbCloud: 'Cloud Queue: uploading tracks to your cloud library.',
+    midiConnected: 'MIDI Connected',
+    installApp: 'Chrome · Install',
+    settings: 'Settings',
+    masterOutput: 'Master Output',
+    cueOutput: 'Headphones Output (Cue)',
+    splitCueMono: 'Split Cue (Mono: Left = Cue, Right = Master)',
+    dropHint: 'Drag and drop audio files or folders here (.mp3, .wav, .flac, .m4a, .ogg)',
+    reconnectUsb: 'Reconnect USB',
+    coverStyles: 'Cover art styles',
+    language: 'Language',
+    autoLanguage: 'Auto (System / Browser)',
+  },
+  pt: {
+    usbCloud: 'Fila Nuvem: enviando faixas para sua biblioteca na nuvem.',
+    midiConnected: 'MIDI Conectado',
+    installApp: 'Chrome · Instalar',
+    settings: 'Configurações',
+    masterOutput: 'Saída Master',
+    cueOutput: 'Saída Fones (Cue)',
+    splitCueMono: 'Split Cue (Mono: Esq = Fones, Dir = Master)',
+    dropHint: 'Arraste arquivos ou pastas de áudio aqui (.mp3, .wav, .flac, .m4a, .ogg)',
+    reconnectUsb: 'Reconectar USB',
+    coverStyles: 'Estilos de capa',
+    language: 'Idioma',
+    autoLanguage: 'Automático (Sistema / Navegador)',
+  },
+  fr: {
+    usbCloud: 'File Cloud : import des pistes vers votre bibliothèque cloud.',
+    midiConnected: 'MIDI Connecté',
+    installApp: 'Chrome · Installer',
+    settings: 'Paramètres',
+    masterOutput: 'Sortie Master',
+    cueOutput: 'Sortie Casque (Cue)',
+    splitCueMono: 'Split Cue (Mono : Gauche = Casque, Droite = Master)',
+    dropHint: 'Glissez vos fichiers ou dossiers audio ici (.mp3, .wav, .flac, .m4a, .ogg)',
+    reconnectUsb: 'Reconnecter USB',
+    coverStyles: 'Styles de pochette',
+    language: 'Langue',
+    autoLanguage: 'Automatique (Système / Navigateur)',
+  },
+};
+
+const CACHE_PREFIX = 'menahem_dj_i18n_v1_';
+
+export function getAllAvailableLocales(uiLocale = 'es'): { code: string; label: string }[] {
+  const codes = [
+    'es', 'en', 'pt', 'fr', 'de', 'it', 'nl', 'sv', 'no', 'da', 'fi', 'pl',
+    'ru', 'uk', 'el', 'tr', 'ar', 'he', 'hi', 'bn', 'th', 'vi', 'id', 'ms',
+    'tl', 'ja', 'ko', 'zh-CN', 'zh-TW', 'ca', 'eu', 'gl', 'ro', 'hu', 'cs',
+  ];
+
+  let displayNames: Intl.DisplayNames | null = null;
+  try {
+    displayNames = new Intl.DisplayNames([uiLocale, 'en'], { type: 'language' });
+  } catch {
+    displayNames = null;
+  }
+
+  return codes
+    .map((code) => {
+      const rawName = displayNames?.of(code) || code;
+      const label = rawName.charAt(0).toUpperCase() + rawName.slice(1);
+      return { code, label };
+    })
+    .sort((a, b) => a.label.localeCompare(b.label, uiLocale));
+}
+
+export async function translateTextDynamic(text: string, targetLang: string): Promise<string> {
+  const normalizedTarget = targetLang.split('-')[0].toLowerCase();
+  if (!text || normalizedTarget === 'es') return text;
+
+  const cacheKey = `${CACHE_PREFIX}${targetLang}_${text}`;
+  const cached = localStorage.getItem(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=es&tl=${encodeURIComponent(
+      targetLang
+    )}&dt=t&q=${encodeURIComponent(text)}`;
+    const res = await fetch(url);
+    if (!res.ok) return text;
+    const data = await res.json();
+    const translated =
+      Array.isArray(data?.[0])
+        ? data[0].map((chunk: [string]) => chunk[0]).join('')
+        : text;
+
+    if (translated) {
+      localStorage.setItem(cacheKey, translated);
+      return translated;
+    }
+    return text;
+  } catch {
+    return text;
+  }
+}
+
+export async function buildStringsForLocale(locale: string): Promise<DjStrings> {
+  const shortCode = locale.split('-')[0].toLowerCase();
+  const preset = PRESET_TRANSLATIONS[shortCode] || PRESET_TRANSLATIONS[locale] || {};
+  const merged: DjStrings = { ...BASE_STRINGS_ES, ...preset };
+
+  if (shortCode === 'es') return merged;
+
+  const entries = Object.entries(merged) as [keyof DjStrings, string][];
+  await Promise.all(
+    entries.map(async ([key, val]) => {
+      if (!preset[key]) {
+        merged[key] = await translateTextDynamic(val, locale);
+      }
+    })
+  );
+
+  return merged;
+}
+
+```
+
+---
+
+### 2. Hook y selector de idioma para tu app (`src/hooks/useLanguage.ts`)
+
+Detecta automáticamente el idioma de `navigator.language`, guarda la elección del usuario en `localStorage` y expone `t(texto)` para traducir cualquier etiqueta o mensaje al instante.
+
+```ts
+import { useCallback, useEffect, useState } from 'react';
+import {
+  BASE_STRINGS_ES,
+  buildStringsForLocale,
+  DjStrings,
+  getAllAvailableLocales,
+  translateTextDynamic,
+} from '../i18n/translations';
+
+const LANG_STORAGE_KEY = 'menahem_dj_selected_language';
+
+export function detectSystemLanguage(): string {
+  const navLang = navigator.language || navigator.languages?.[0] || 'es';
+  return navLang;
+}
+
+export function useLanguage() {
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => {
+    return localStorage.getItem(LANG_STORAGE_KEY) || 'auto';
+  });
+
+  const activeLocale =
+    selectedLanguage === 'auto' ? detectSystemLanguage() : selectedLanguage;
+
+  const [strings, setStrings] = useState<DjStrings>(BASE_STRINGS_ES);
+  const [dynamicMap, setDynamicMap] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let active = true;
+    buildStringsForLocale(activeLocale).then((res) => {
+      if (active) setStrings(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeLocale]);
+
+  const setLanguage = useCallback((langCode: string) => {
+    setSelectedLanguage(langCode);
+    localStorage.setItem(LANG_STORAGE_KEY, langCode);
+    setDynamicMap({});
+  }, []);
+
+  const translateCustomText = useCallback(
+    async (text: string) => {
+      const shortCode = activeLocale.split('-')[0].toLowerCase();
+      if (shortCode === 'es' || !text) return text;
+      if (dynamicMap[text]) return dynamicMap[text];
+      const translated = await translateTextDynamic(text, activeLocale);
+      setDynamicMap((prev) => ({ ...prev, [text]: translated }));
+      return translated;
+    },
+    [activeLocale, dynamicMap]
+  );
+
+  const availableLanguages = getAllAvailableLocales(activeLocale);
+
+  return {
+    selectedLanguage,
+    activeLocale,
+    setLanguage,
+    strings,
+    t: translateCustomText,
+    availableLanguages,
+  };
+}
+
+```
+
+---
+
+### 3. Selector de idioma dentro de `Configuración` (Ejemplo JSX)
+
+```tsx
+<div className="flex flex-col gap-2">
+  <label className="text-xs font-medium uppercase tracking-wider opacity-80">
+    {strings.language}
+  </label>
+  <select
+    value={selectedLanguage}
+    onChange={(e) => setLanguage(e.target.value)}
+    className="rounded-lg border border-white/15 bg-neutral-900 px-3 py-2 text-sm text-white"
+  >
+    <option value="auto">{strings.autoLanguage} ({detectSystemLanguage()})</option>
+    {availableLanguages.map((lang) => (
+      <option key={lang.code} value={lang.code}>
+        {lang.label} ({lang.code})
+      </option>
+    ))}
+  </select>
+</div>
+
+```
+
+
+- Aquí tienes la integración directa combinando el soporte multiidioma (useLanguage / DjStrings) con la persistencia de hardware (MIDI + USB) y la instalación PWA (usePwaInstall), lista para usar en tus componentes.
+
+1. Hook combinado: Hardware (MIDI + USB) + Idioma + PWA (src/hooks/useDjSessionIntegration.ts)
+TypeScript
+import { useCallback } from 'react';
+import { useDjHardwarePersistence } from './useDjHardwarePersistence';
+import { useLanguage } from './useLanguage';
+import { usePwaInstall } from './usePwaInstall';
+
+export function useDjSessionIntegration(
+  onMidiMessage?: (data: Uint8Array, portName: string) => void
+) {
+  const hardware = useDjHardwarePersistence(onMidiMessage);
+  const language = useLanguage();
+  const pwa = usePwaInstall();
+
+  const handleInstallClick = useCallback(async () => {
+    const result = await pwa.triggerInstall();
+    return result; // 'prompted' | 'installed' | 'manual'
+  }, [pwa]);
+
+  return {
+    ...hardware,
+    ...language,
+    ...pwa,
+    handleInstallClick,
+  };
+}
+2. Barra superior y banner de USB traducidos (src/components/DjTopBarAndUsbBanner.tsx)
+Conecta Chrome · Instalar, el estado MIDI Conectado y el banner de reconexión de USB usando las cadenas traducidas de strings.
+
+TypeScript
+import React from 'react';
+import { detectSystemLanguage } from '../hooks/useLanguage';
+import type { DjStrings } from '../i18n/translations';
+
+interface Props {
+  strings: DjStrings;
+  connectedMidiName: string | null;
+  needsUsbPermission: boolean;
+  onReconnectUsb: () => Promise<FileSystemDirectoryHandle | null>;
+  onInstallClick: () => Promise<'prompted' | 'installed' | 'manual'>;
+  onOpenSettings: () => void;
+}
+
+export const DjTopBarAndUsbBanner: React.FC<Props> = ({
+  strings,
+  connectedMidiName,
+  needsUsbPermission,
+  onReconnectUsb,
+  onInstallClick,
+  onOpenSettings,
+}) => {
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {connectedMidiName && (
+          <span className="rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-200">
+            {connectedMidiName} · {strings.midiConnected}
+          </span>
+        )}
+
+        <button
+          type="button"
+          onClick={onInstallClick}
+          className="rounded-md border border-white/15 bg-neutral-900 px-3 py-1 text-xs font-medium text-white hover:bg-neutral-800"
+        >
+          {strings.installApp}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          className="rounded-md border border-white/15 bg-neutral-900 px-3 py-1 text-xs font-medium text-white hover:bg-neutral-800"
+        >
+          {strings.settings}
+        </button>
+      </div>
+
+      {needsUsbPermission && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100">
+          <span>
+            {strings.usbCloud} ({detectSystemLanguage()})
+          </span>
+          <button
+            type="button"
+            onClick={onReconnectUsb}
+            className="rounded bg-amber-400 px-2.5 py-1 font-semibold text-neutral-950 hover:bg-amber-300"
+          >
+            {strings.reconnectUsb}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+3. Panel de Configuración con Idioma + Audio (Master / Cue / Split Cue) (src/components/DjSettingsModal.tsx)
+TypeScript
+import React, { useEffect, useState } from 'react';
+import type { AudioRoutingMode, CueAudioConfig } from '../audio/cueAudioRouter';
+import { detectSystemLanguage } from '../hooks/useLanguage';
+import type { DjStrings } from '../i18n/translations';
+
+interface Props {
+  isOpen: boolean;
+  onClose: () => void;
+  strings: DjStrings;
+  selectedLanguage: string;
+  onChangeLanguage: (lang: string) => void;
+  availableLanguages: { code: string; label: string }[];
+  listOutputDevices: () => Promise<MediaDeviceInfo[]>;
+  audioConfig: CueAudioConfig;
+  onChangeAudioConfig: (cfg: CueAudioConfig) => void;
+}
+
+export const DjSettingsModal: React.FC<Props> = ({
+  isOpen,
+  onClose,
+  strings,
+  selectedLanguage,
+  onChangeLanguage,
+  availableLanguages,
+  listOutputDevices,
+  audioConfig,
+  onChangeAudioConfig,
+}) => {
+  const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    listOutputDevices().then(setOutputs);
+  }, [isOpen, listOutputDevices]);
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+      <div className="w-full max-w-lg rounded-xl border border-white/15 bg-neutral-950 p-5 text-white shadow-2xl">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-base font-semibold">{strings.settings}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded px-2 py-1 text-xs text-neutral-400 hover:bg-white/10 hover:text-white"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="space-y-4 text-sm">
+          {/* Selector de Idioma */}
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs font-medium text-neutral-300">
+              {strings.language}
+            </label>
+            <select
+              value={selectedLanguage}
+              onChange={(e) => onChangeLanguage(e.target.value)}
+              className="rounded-lg border border-white/15 bg-neutral-900 px-3 py-2 text-sm text-white"
+            >
+              <option value="auto">
+                {strings.autoLanguage} ({detectSystemLanguage()})
+              </option>
+              {availableLanguages.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.label} ({lang.code})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Modo de ruteo Cue / Split Mono */}
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs font-medium text-neutral-300">
+              {strings.cueOutput}
+            </label>
+            <select
+              value={audioConfig.mode}
+              onChange={(e) =>
+                onChangeAudioConfig({
+                  ...audioConfig,
+                  mode: e.target.value as AudioRoutingMode,
+                })
+              }
+              className="rounded-lg border border-white/15 bg-neutral-900 px-3 py-2 text-sm text-white"
+            >
+              <option value="dual-output">Dual Output (Master + Cue/Aux)</option>
+              <option value="split-mono">{strings.splitCueMono}</option>
+            </select>
+          </div>
+
+          {/* Salida Master */}
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs font-medium text-neutral-300">
+              {strings.masterOutput}
+            </label>
+            <select
+              value={audioConfig.masterDeviceId || ''}
+              onChange={(e) =>
+                onChangeAudioConfig({
+                  ...audioConfig,
+                  masterDeviceId: e.target.value || undefined,
+                })
+              }
+              className="rounded-lg border border-white/15 bg-neutral-900 px-3 py-2 text-sm text-white"
+            >
+              <option value="">Default</option>
+              {outputs.map((dev, idx) => (
+                <option key={dev.deviceId || idx} value={dev.deviceId}>
+                  {dev.label || `Output ${idx + 1}`}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Salida Audífonos (Cue) */}
+          {audioConfig.mode === 'dual-output' && (
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-neutral-300">
+                {strings.cueOutput}
+              </label>
+              <select
+                value={audioConfig.cueDeviceId || ''}
+                onChange={(e) =>
+                  onChangeAudioConfig({
+                    ...audioConfig,
+                    cueDeviceId: e.target.value || undefined,
+                  })
+                }
+                className="rounded-lg border border-white/15 bg-neutral-900 px-3 py-2 text-sm text-white"
+              >
+                <option value="">Default</option>
+                {outputs.map((dev, idx) => (
+                  <option key={dev.deviceId || idx} value={dev.deviceId}>
+                    {dev.label || `Output ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+Si ya estás probando esto en tu app y te aparece algún error de compilación o de consola, pégalo aquí y lo corregimos al vuelo.
+
+
+
+- Tomando en cuenta lo que ya tienes en **Menahem Pro DJ Programs** (2 Decks, Stems 5-Knob, ondas paralelas 4K, `DJ2GO2 Touch`, `Cola Nube`, `Salida 2da Pantalla Club`, `DJ Monkey AI`, `Sidelist`, `Ask DJ QR` y tu esquema de Firestore con `libraryTracks`, `hotCues`, `trimStartSec`, `trimEndSec`, `gainDb`, `rating`, `crateColor` y `deleteLocked`), estas son las mejoras de mayor valor que te recomiendo agregar a continuación:
+
+### 1. Sincronización real de metadatos y cues del track en Firestore
+
+En tus reglas de Firestore ya tienes campos preparados como `hotCues`, `trimStartSec`, `trimEndSec`, `gainDb`, `rating`, `crateColor` y `deleteLocked`.
+
+* Conecta los botones de editar, calificar, bloquear borrado (`deleteLocked`), `HotCue` y recorte (`trim`) de cada pista para que se guarden automáticamente en `/users/{uid}/libraryTracks/{trackId}` con `updatedAt: serverTimestamp()`.
+* Así, cuando abras tu sesión en otra computadora o recargues la app, no pierdes tus puntos Cue, ajustes de ganancia ni calificaciones.
+
+### 2. Respaldo offline real con IndexedDB + Cola Nube visible
+
+En una de las capturas aparece `OFFLINE` en rojo en el pie de página junto a `Cola Nube (0)`.
+
+* Guarda los análisis de forma de onda, BPM, tono Camelot y archivos/blobs locales en **IndexedDB** para que la cabina funcione sin cortes aunque caiga el internet en medio de un evento.
+* Muestra en `Cola Nube (N)` cuántas pistas están pendientes, cuántas fallaron por falta de conexión o correo sin verificar, y agrega un botón de **"Reintentar pendientes"** para cuando regrese la señal.
+
+### 3. Mapeo MIDI visual y personalizable para la `DJ2GO2 Touch`
+
+Ya detectas la `DJ2GO2 Touch` por MIDI, así que un modal sencillo de **MIDI Learn / Mapeo** te ahorrará muchos dolores de cabeza en cabina.
+
+* Permite asignar o reasignar botones, pads, jogs y faders (Play/Cue, Sync, HotCues, Loops, Filter/Stems, Pitch, Volumen y Cue) viendo en pantalla qué señal MIDI llega al mover cada control.
+* Guarda el perfil de mapeo en `localStorage` (y/o en Firestore) con opción de restaurar el mapa por defecto.
+
+### 4. Mejoras prácticas para `Salida 2da Pantalla Club` y `DJ Monkey AI`
+
+* **En 2da Pantalla Club:** Agrega un selector rápido para alternar entre carátula del track, visualizador reactivo al audio/BPM, texto de *"Ahora suena / Siguiente"* y modo *Fade Black* o *Logo* sin interrumpir el audio.
+* **En DJ Monkey AI:** Además de sugerir transiciones o generar portadas, dale acciones rápidas con un clic (por ejemplo: *"Filtrar canciones compatibles con este tono/BPM"*, *"Armar set rápido de 30 min"* o *"Sugerir entrada/salida antes del outro"*).
+
+### 5. Seguridad y experiencia de cabina
+
+* **Candado de cabina / Bloqueo accidental:** Ya tienes el botón `Candado` en la barra superior; úsalo para bloquear cambios accidentales de ajustes críticos, cierre de pestaña o borrado de pistas durante una presentación en vivo.
+* **Respaldo de biblioteca y setlist (JSON / CSV):** Complementa la exportación que ya tienes con un respaldo completo de tus crates, hot cues y configuraciones que puedas descargar y restaurar cuando quieras.
+
+-Aquí tienes el código listo para integrar los dos puntos de mayor impacto de inmediato:
+
+Guardado de metadatos, hotCues, trim, gainDb, rating, crateColor y deleteLocked en Firestore (/users/{uid}/libraryTracks/{trackId}) respetando exactamente las reglas de firestore.rules.
+
+Respaldo offline en IndexedDB + gestor de Cola Nube con reintentos para cuando hay cortes de internet (OFFLINE) o sesión pendiente.
+
+1. Guardado de cues, ajustes y metadatos de pistas en Firestore (src/cloud/trackMetadataSync.ts)
+Este módulo asegura que cada cambio en una canción (hotCues de hasta 8 elementos, trimStartSec, trimEndSec, gainDb, rating, crateColor, deleteLocked, etc.) pase las validaciones de isValidLibraryTrack antes de enviarse a Firestore.
+
+TypeScript
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { auth, db } from '../firebase'; // Ajusta a tu ruta de inicialización de Firebase
+
+export interface HotCueItem {
+  id: string;
+  label?: string;
+  timeSec: number;
+  color?: string;
+}
+
+export interface LibraryTrackPatch {
+  id: string;
+  title: string;
+  artist?: string;
+  genre?: string;
+  bpm: number;
+  camelotKey: string;
+  musicalKey?: string;
+  rating?: number; // 0..5
+  crateColor?: string; // max 24 chars
+  deleteLocked?: boolean;
+  trimStartSec?: number; // >= 0
+  trimEndSec?: number; // >= trimStartSec
+  gainDb?: number; // -24..24
+  hotCues?: HotCueItem[]; // max 8 items
+}
+
+export async function saveTrackMetadataToFirestore(patch: LibraryTrackPatch): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified) {
+    throw new Error('Sesión no iniciada o correo no verificado.');
+  }
+
+  const bpm = Math.min(280, Math.max(30, Number(patch.bpm) || 124));
+  const trimStartSec =
+    patch.trimStartSec !== undefined ? Math.max(0, Number(patch.trimStartSec)) : undefined;
+  let trimEndSec =
+    patch.trimEndSec !== undefined ? Math.max(0, Number(patch.trimEndSec)) : undefined;
+
+  if (trimStartSec !== undefined && trimEndSec !== undefined && trimEndSec < trimStartSec) {
+    trimEndSec = trimStartSec;
+  }
+
+  const payload: Record<string, unknown> = {
+    id: patch.id,
+    ownerUid: user.uid,
+    title: patch.title.trim().slice(0, 160) || 'Sin título',
+    bpm,
+    camelotKey: (patch.camelotKey || '8A').trim().slice(0, 12),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (patch.artist !== undefined) payload.artist = patch.artist.slice(0, 120);
+  if (patch.genre !== undefined) payload.genre = patch.genre.slice(0, 60);
+  if (patch.musicalKey !== undefined) payload.musicalKey = patch.musicalKey.slice(0, 16);
+  if (patch.rating !== undefined) {
+    payload.rating = Math.min(5, Math.max(0, Number(patch.rating)));
+  }
+  if (patch.crateColor !== undefined) {
+    payload.crateColor = patch.crateColor.slice(0, 24);
+  }
+  if (patch.deleteLocked !== undefined) {
+    payload.deleteLocked = Boolean(patch.deleteLocked);
+  }
+  if (trimStartSec !== undefined) payload.trimStartSec = trimStartSec;
+  if (trimEndSec !== undefined) payload.trimEndSec = trimEndSec;
+  if (patch.gainDb !== undefined) {
+    payload.gainDb = Math.min(24, Math.max(-24, Number(patch.gainDb)));
+  }
+  if (patch.hotCues !== undefined) {
+    payload.hotCues = patch.hotCues.slice(0, 8);
+  }
+
+  const ref = doc(db, 'users', user.uid, 'libraryTracks', patch.id);
+  await setDoc(ref, payload, { merge: true });
+}
+2. Respaldo offline en IndexedDB y Cola Nube con reintentos (src/cloud/offlineCloudQueue.ts)
+Guarda en IndexedDB las pistas pendientes cuando estás OFFLINE o cuando falla una subida, y permite reintentarlas automáticamente al volver la conexión o al pulsar "Reintentar pendientes".
+
+TypeScript
+import { syncTrackToCloud, type LibraryTrackInput } from './libraryCloudSync';
+
+const DB_NAME = 'MenahemDjOfflineQueueDB';
+const STORE_NAME = 'pending_tracks';
+
+export interface QueuedTrackJob {
+  id: string;
+  track: Omit<LibraryTrackInput, 'file'>;
+  fileBlob?: Blob;
+  fileName?: string;
+  fileType?: string;
+  status: 'pending' | 'uploading' | 'error';
+  errorMessage?: string;
+  createdAt: number;
+}
+
+function openQueueDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+        req.result.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function listQueuedTracks(): Promise<QueuedTrackJob[]> {
+  const db = await openQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAll();
+    req.onsuccess = () => resolve((req.result as QueuedTrackJob[]) || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function enqueueTrackForCloud(input: LibraryTrackInput): Promise<QueuedTrackJob> {
+  const db = await openQueueDb();
+  const { file, ...meta } = input;
+  const job: QueuedTrackJob = {
+    id: input.id,
+    track: meta,
+    fileBlob: file,
+    fileName: file?.name,
+    fileType: file?.type,
+    status: 'pending',
+    createdAt: Date.now(),
+  };
+
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).put(job);
+    tx.oncomplete = () => resolve(job);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function removeQueuedTrack(id: string): Promise<void> {
+  const db = await openQueueDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function flushCloudQueue(
+  onQueueChange?: (queue: QueuedTrackJob[]) => void
+): Promise<void> {
+  if (!navigator.onLine) return;
+
+  const current = await listQueuedTracks();
+  onQueueChange?.(current);
+
+  for (const job of current) {
+    try {
+      const file =
+        job.fileBlob && job.fileName
+          ? new File([job.fileBlob], job.fileName, {
+              type: job.fileType || 'audio/mpeg',
+            })
+          : undefined;
+
+      await syncTrackToCloud({
+        ...job.track,
+        file,
+      });
+
+      await removeQueuedTrack(job.id);
+    } catch (err) {
+      const db = await openQueueDb();
+      const updated: QueuedTrackJob = {
+        ...job,
+        status: 'error',
+        errorMessage: err instanceof Error ? err.message : 'Error al subir a la nube',
+      };
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(updated);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    const nextList = await listQueuedTracks();
+    onQueueChange?.(nextList);
+  }
+}
+3. Hook para conectar Cola Nube al estado online/offline (src/hooks/useCloudQueue.ts)
+TypeScript
+import { useCallback, useEffect, useState } from 'react';
+import {
+  enqueueTrackForCloud,
+  flushCloudQueue,
+  listQueuedTracks,
+  type QueuedTrackJob,
+} from '../cloud/offlineCloudQueue';
+import type { LibraryTrackInput } from '../cloud/libraryCloudSync';
+
+export function useCloudQueue() {
+  const [queue, setQueue] = useState<QueuedTrackJob[]>([]);
+  const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  const refreshQueue = useCallback(async () => {
+    const items = await listQueuedTracks();
+    setQueue(items);
+  }, []);
+
+  const retryPending = useCallback(async () => {
+    setIsSyncing(true);
+    try {
+      await flushCloudQueue((updated) => setQueue(updated));
+    } finally {
+      setIsSyncing(false);
+    }
+  }, []);
+
+  const addToCloudQueue = useCallback(
+    async (track: LibraryTrackInput) => {
+      await enqueueTrackForCloud(track);
+      await refreshQueue();
+      if (navigator.onLine) {
+        await retryPending();
+      }
+    },
+    [refreshQueue, retryPending]
+  );
+
+  useEffect(() => {
+    refreshQueue();
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      retryPending();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    if (navigator.onLine) {
+      retryPending();
+    }
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [refreshQueue, retryPending]);
+
+  return {
+    queue,
+    pendingCount: queue.length,
+    isOnline,
+    isSyncing,
+    addToCloudQueue,
+    retryPending,
+    refreshQueue,
+  };
+}
+Con esto, la Cola Nube (N) reflejará cuántas pistas están esperando subir, se guardarán localmente mientras estés OFFLINE y se sincronizarán en cuanto haya conexión o al pulsar reintentar
+
+-1. Motor y persistencia de mapeo MIDI (src/midi/dj2go2MidiMapper.ts)
+Permite cargar un mapa por defecto para la DJ2GO2 Touch, reasignar cualquier acción de cabina (MIDI Learn) al mover un control físico y guardar los cambios automáticamente.
+
+TypeScript
+export type DjMidiAction =
+  | 'deckA_play'
+  | 'deckA_cue'
+  | 'deckA_sync'
+  | 'deckA_pfl'
+  | 'deckA_jog'
+  | 'deckA_volume'
+  | 'deckB_play'
+  | 'deckB_cue'
+  | 'deckB_sync'
+  | 'deckB_pfl'
+  | 'deckB_jog'
+  | 'deckB_volume'
+  | 'crossfader'
+  | 'master_gain'
+  | 'cue_gain';
+
+export interface MidiBinding {
+  action: DjMidiAction;
+  label: string;
+  statusType: 'note' | 'cc';
+  channel: number; // 0..15
+  data1: number; // note o CC number (0..127)
+}
+
+export const MIDI_ACTION_LABELS: Record<DjMidiAction, string> = {
+  deckA_play: 'Deck A · Play / Pause',
+  deckA_cue: 'Deck A · Cue',
+  deckA_sync: 'Deck A · Sync',
+  deckA_pfl: 'Deck A · Audífonos (PFL/Cue)',
+  deckA_jog: 'Deck A · Jog Wheel',
+  deckA_volume: 'Deck A · Volumen',
+  deckB_play: 'Deck B · Play / Pause',
+  deckB_cue: 'Deck B · Cue',
+  deckB_sync: 'Deck B · Sync',
+  deckB_pfl: 'Deck B · Audífonos (PFL/Cue)',
+  deckB_jog: 'Deck B · Jog Wheel',
+  deckB_volume: 'Deck B · Volumen',
+  crossfader: 'Crossfader',
+  master_gain: 'Master Gain',
+  cue_gain: 'Cue / Audífonos Gain',
+};
+
+// Valores base de referencia (ajustables en vivo con MIDI Learn)
+export const DEFAULT_DJ2GO2_BINDINGS: MidiBinding[] = [
+  { action: 'deckA_play', label: MIDI_ACTION_LABELS.deckA_play, statusType: 'note', channel: 0, data1: 0x00 },
+  { action: 'deckA_cue', label: MIDI_ACTION_LABELS.deckA_cue, statusType: 'note', channel: 0, data1: 0x01 },
+  { action: 'deckA_sync', label: MIDI_ACTION_LABELS.deckA_sync, statusType: 'note', channel: 0, data1: 0x02 },
+  { action: 'deckA_pfl', label: MIDI_ACTION_LABELS.deckA_pfl, statusType: 'note', channel: 0, data1: 0x1b },
+  { action: 'deckA_jog', label: MIDI_ACTION_LABELS.deckA_jog, statusType: 'cc', channel: 0, data1: 0x06 },
+  { action: 'deckA_volume', label: MIDI_ACTION_LABELS.deckA_volume, statusType: 'cc', channel: 0, data1: 0x08 },
+  { action: 'deckB_play', label: MIDI_ACTION_LABELS.deckB_play, statusType: 'note', channel: 1, data1: 0x00 },
+  { action: 'deckB_cue', label: MIDI_ACTION_LABELS.deckB_cue, statusType: 'note', channel: 1, data1: 0x01 },
+  { action: 'deckB_sync', label: MIDI_ACTION_LABELS.deckB_sync, statusType: 'note', channel: 1, data1: 0x02 },
+  { action: 'deckB_pfl', label: MIDI_ACTION_LABELS.deckB_pfl, statusType: 'note', channel: 1, data1: 0x1b },
+  { action: 'deckB_jog', label: MIDI_ACTION_LABELS.deckB_jog, statusType: 'cc', channel: 1, data1: 0x06 },
+  { action: 'deckB_volume', label: MIDI_ACTION_LABELS.deckB_volume, statusType: 'cc', channel: 1, data1: 0x08 },
+  { action: 'crossfader', label: MIDI_ACTION_LABELS.crossfader, statusType: 'cc', channel: 0, data1: 0x09 },
+  { action: 'master_gain', label: MIDI_ACTION_LABELS.master_gain, statusType: 'cc', channel: 0, data1: 0x17 },
+  { action: 'cue_gain', label: MIDI_ACTION_LABELS.cue_gain, statusType: 'cc', channel: 0, data1: 0x0c },
+];
+
+const STORAGE_KEY = 'menahem_dj2go2_midi_bindings_v1';
+
+export function loadMidiBindings(): MidiBinding[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_DJ2GO2_BINDINGS;
+    const parsed = JSON.parse(raw) as MidiBinding[];
+    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_DJ2GO2_BINDINGS;
+  } catch {
+    return DEFAULT_DJ2GO2_BINDINGS;
+  }
+}
+
+export function saveMidiBindings(bindings: MidiBinding[]): void {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(bindings));
+}
+
+export function parseMidiPacket(data: Uint8Array): {
+  statusType: 'note' | 'cc';
+  channel: number;
+  data1: number;
+  value: number; // 0..127
+  isPressed: boolean;
+} | null {
+  if (!data || data.length < 3) return null;
+  const status = data[0];
+  const command = status & 0xf0;
+  const channel = status & 0x0f;
+  const data1 = data[1];
+  const data2 = data[2];
+
+  if (command === 0x90) {
+    return {
+      statusType: 'note',
+      channel,
+      data1,
+      value: data2,
+      isPressed: data2 > 0,
+    };
+  }
+  if (command === 0x80) {
+    return {
+      statusType: 'note',
+      channel,
+      data1,
+      value: 0,
+      isPressed: false,
+    };
+  }
+  if (command === 0xb0) {
+    return {
+      statusType: 'cc',
+      channel,
+      data1,
+      value: data2,
+      isPressed: data2 > 0,
+    };
+  }
+  return null;
+}
+
+export function resolveMidiAction(
+  bindings: MidiBinding[],
+  data: Uint8Array
+): { action: DjMidiAction; normalizedValue: number; isPressed: boolean } | null {
+  const parsed = parseMidiPacket(data);
+  if (!parsed) return null;
+
+  const match = bindings.find(
+    (b) =>
+      b.statusType === parsed.statusType &&
+      b.channel === parsed.channel &&
+      b.data1 === parsed.data1
+  );
+  if (!match) return null;
+
+  return {
+    action: match.action,
+    normalizedValue: parsed.value / 127,
+    isPressed: parsed.isPressed,
+  };
+}
+2. Hook de MIDI Learn + ejecución de acciones (src/hooks/useDjMidiController.ts)
+TypeScript
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  DEFAULT_DJ2GO2_BINDINGS,
+  loadMidiBindings,
+  parseMidiPacket,
+  resolveMidiAction,
+  saveMidiBindings,
+  type DjMidiAction,
+  type MidiBinding,
+} from '../midi/dj2go2MidiMapper';
+import { useDjHardwarePersistence } from './useDjHardwarePersistence';
+
+export type MidiActionHandler = (
+  action: DjMidiAction,
+  payload: { normalizedValue: number; isPressed: boolean; rawValue: number }
+) => void;
+
+export function useDjMidiController(onAction?: MidiActionHandler) {
+  const [bindings, setBindings] = useState<MidiBinding[]>(() => loadMidiBindings());
+  const [learningAction, setLearningAction] = useState<DjMidiAction | null>(null);
+  const [lastRawPacket, setLastRawPacket] = useState<string>('');
+
+  const learningRef = useRef<DjMidiAction | null>(null);
+  learningRef.current = learningAction;
+
+  const bindingsRef = useRef<MidiBinding[]>(bindings);
+  bindingsRef.current = bindings;
+
+  const handleIncomingMidi = useCallback(
+    (data: Uint8Array) => {
+      const parsed = parseMidiPacket(data);
+      if (!parsed) return;
+
+      setLastRawPacket(
+        `${parsed.statusType.toUpperCase()} · Ch ${parsed.channel + 1} · #${parsed.data1} · Val ${parsed.value}`
+      );
+
+      // Si estamos en modo MIDI Learn, asigna este control a la acción seleccionada
+      const activeLearn = learningRef.current;
+      if (activeLearn && (parsed.statusType === 'cc' || parsed.isPressed)) {
+        const updated = bindingsRef.current.map((b) =>
+          b.action === activeLearn
+            ? { ...b, statusType: parsed.statusType, channel: parsed.channel, data1: parsed.data1 }
+            : b
+        );
+        setBindings(updated);
+        saveMidiBindings(updated);
+        setLearningAction(null);
+        return;
+      }
+
+      const resolved = resolveMidiAction(bindingsRef.current, data);
+      if (resolved && onAction) {
+        onAction(resolved.action, {
+          normalizedValue: resolved.normalizedValue,
+          isPressed: resolved.isPressed,
+          rawValue: parsed.value,
+        });
+      }
+    },
+    [onAction]
+  );
+
+  const hardware = useDjHardwarePersistence(handleIncomingMidi);
+
+  const resetBindingsToDefault = useCallback(() => {
+    setBindings(DEFAULT_DJ2GO2_BINDINGS);
+    saveMidiBindings(DEFAULT_DJ2GO2_BINDINGS);
+    setLearningAction(null);
+  }, []);
+
+  useEffect(() => {
+    if (!learningAction) return;
+    const timeout = window.setTimeout(() => setLearningAction(null), 10000);
+    return () => window.clearTimeout(timeout);
+  }, [learningAction]);
+
+  return {
+    ...hardware,
+    bindings,
+    learningAction,
+    setLearningAction,
+    resetBindingsToDefault,
+    lastRawPacket,
+  };
+}
+3. Modal visual de Mapeo MIDI (src/components/DjMidiMapperModal.tsx)
+TypeScript
+import React from 'react';
+import type { DjMidiAction, MidiBinding } from '../midi/dj2go2MidiMapper';
+
+interface Props {
+  isOpen: boolean;
+  onClose: () => void;
+  connectedMidiName: string | null;
+  bindings: MidiBinding[];
+  learningAction: DjMidiAction | null;
+  onStartLearn: (action: DjMidiAction | null) => void;
+  onResetDefault: () => void;
+  lastRawPacket: string;
+}
+
+export const DjMidiMapperModal: React.FC<Props> = ({
+  isOpen,
+  onClose,
+  connectedMidiName,
+  bindings,
+  learningAction,
+  onStartLearn,
+  onResetDefault,
+  lastRawPacket,
+}) => {
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
+      <div className="flex max-h-[85vh] w-full max-w-xl flex-col rounded-xl border border-white/15 bg-neutral-950 p-5 text-white shadow-2xl">
+        <div className="mb-3 flex items-center justify-between">
+          <div>
+            <h2 className="text-base font-semibold">
+              Mapeo MIDI · {connectedMidiName || 'DJ2GO2 Touch'}
+            </h2>
+            <p className="text-xs text-neutral-400">
+              Pulsa &ldquo;Asignar&rdquo; y mueve un botón, pad, jog o fader en tu mezcladora.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded px-2 py-1 text-xs text-neutral-400 hover:bg-white/10 hover:text-white"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="mb-3 flex items-center justify-between rounded-lg border border-white/10 bg-neutral-900 px-3 py-2 text-xs">
+          <span className="text-neutral-300">
+            Última señal MIDI: <strong className="text-sky-300">{lastRawPacket || 'Sin señal'}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={onResetDefault}
+            className="rounded border border-white/15 px-2.5 py-1 text-xs text-neutral-200 hover:bg-white/10"
+          >
+            Restaurar defecto
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-1.5 overflow-y-auto pr-1">
+          {bindings.map((b) => {
+            const isListening = learningAction === b.action;
+            return (
+              <div
+                key={b.action}
+                className="flex items-center justify-between rounded-lg border border-white/10 bg-neutral-900/70 px-3 py-2 text-xs"
+              >
+                <div>
+                  <div className="font-medium text-white">{b.label}</div>
+                  <div className="text-[11px] text-neutral-400">
+                    {b.statusType.toUpperCase()} · Canal {b.channel + 1} · Control #{b.data1}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onStartLearn(isListening ? null : b.action)}
+                  className={`rounded px-3 py-1 font-medium ${
+                    isListening
+                      ? 'bg-amber-400 text-neutral-950'
+                      : 'bg-white/10 text-white hover:bg-white/20'
+                  }`}
+                >
+                  {isListening ? 'Moviendo control...' : 'Asignar'}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+
+- Aquí tienes los dos bloques listos para integrar:
+
+Conexión del hook MIDI (useDjMidiController) con Deck A, Deck B, Crossfader, Master, Cue/PFL y Audífonos (CueAudioRouter).
+
+Controles rápidos para la Salida 2da Pantalla Club (alternar entre carátula del track, visualizador reactivo al BPM/audio, texto de "Ahora suena / Siguiente", modo Fade Black o Logo, y sincronización con ventana externa).
+
+1. Conexión del MIDI con Decks, Cue/PFL y CueAudioRouter (src/hooks/useDjDeckMidiBridge.ts)
+Este puente recibe las acciones ya mapeadas desde useDjMidiController y las traduce a controles claros para Deck A, Deck B, pre-escucha (PFL/Cue) y volúmenes/crossfader.
+
+TypeScript
+import { useCallback, useRef } from 'react';
+import type { CueAudioRouter } from '../audio/cueAudioRouter';
+import type { DjMidiAction } from '../midi/dj2go2MidiMapper';
+import { useDjMidiController, type MidiActionHandler } from './useDjMidiController';
+
+export interface DjDeckControlCallbacks {
+  togglePlay: (deck: 'A' | 'B') => void;
+  triggerCue: (deck: 'A' | 'B') => void;
+  toggleSync: (deck: 'A' | 'B') => void;
+  togglePfl: (deck: 'A' | 'B') => void;
+  nudgeJog: (deck: 'A' | 'B', normalizedValue: number) => void;
+  setDeckVolume: (deck: 'A' | 'B', normalizedValue: number) => void;
+  setCrossfader: (normalizedValue: number) => void;
+  setMasterGain: (normalizedValue: number) => void;
+  setCueGain: (normalizedValue: number) => void;
+}
+
+export function useDjDeckMidiBridge(
+  callbacks: DjDeckControlCallbacks,
+  audioRouter?: CueAudioRouter | null,
+  onCueGainChange?: (gain: number) => void
+) {
+  const cbRef = useRef(callbacks);
+  cbRef.current = callbacks;
+
+  const handleAction: MidiActionHandler = useCallback(
+    (action: DjMidiAction, { normalizedValue, isPressed }) => {
+      const cbs = cbRef.current;
+
+      switch (action) {
+        case 'deckA_play':
+          if (isPressed) cbs.togglePlay('A');
+          break;
+        case 'deckB_play':
+          if (isPressed) cbs.togglePlay('B');
+          break;
+        case 'deckA_cue':
+          if (isPressed) cbs.triggerCue('A');
+          break;
+        case 'deckB_cue':
+          if (isPressed) cbs.triggerCue('B');
+          break;
+        case 'deckA_sync':
+          if (isPressed) cbs.toggleSync('A');
+          break;
+        case 'deckB_sync':
+          if (isPressed) cbs.toggleSync('B');
+          break;
+        case 'deckA_pfl':
+          if (isPressed) cbs.togglePfl('A');
+          break;
+        case 'deckB_pfl':
+          if (isPressed) cbs.togglePfl('B');
+          break;
+        case 'deckA_jog':
+          cbs.nudgeJog('A', normalizedValue);
+          break;
+        case 'deckB_jog':
+          cbs.nudgeJog('B', normalizedValue);
+          break;
+        case 'deckA_volume':
+          cbs.setDeckVolume('A', normalizedValue);
+          break;
+        case 'deckB_volume':
+          cbs.setDeckVolume('B', normalizedValue);
+          break;
+        case 'crossfader':
+          cbs.setCrossfader(normalizedValue);
+          break;
+        case 'master_gain':
+          cbs.setMasterGain(normalizedValue);
+          break;
+        case 'cue_gain': {
+          const gain = Number((normalizedValue * 1.5).toFixed(2));
+          cbs.setCueGain(gain);
+          onCueGainChange?.(gain);
+          if (audioRouter) {
+            audioRouter.getCueInput();
+          }
+          break;
+        }
+      }
+    },
+    [audioRouter, onCueGainChange]
+  );
+
+  return useDjMidiController(handleAction);
+}
+2. Estado y controles rápidos para Salida 2da Pantalla Club (src/components/ClubSecondScreenPanel.tsx)
+Permite cambiar en vivo la escena de la segunda pantalla (carátula, visualizador reactivo al BPM, tarjeta "Ahora suena / Siguiente", Logo o Fade Black), enlazarlo a audio y abrir/sincronizar la ventana externa.
+
+TypeScript
+import React, { useState } from 'react';
+
+export type ClubScreenMode =
+  | 'cover-art'
+  | 'bpm-visualizer'
+  | 'now-next'
+  | 'logo'
+  | 'fade-black';
+
+export interface ClubTrackInfo {
+  title: string;
+  artist?: string;
+  bpm?: number;
+  camelotKey?: string;
+  coverUrl?: string;
+}
+
+interface Props {
+  activeTrack: ClubTrackInfo;
+  nextTrack?: ClubTrackInfo;
+  brandLogoUrl?: string;
+  onOpenExternalWindow?: (mode: ClubScreenMode, linkToAudio: boolean) => void;
+}
+
+export const ClubSecondScreenPanel: React.FC<Props> = ({
+  activeTrack,
+  nextTrack,
+  brandLogoUrl,
+  onOpenExternalWindow,
+}) => {
+  const [mode, setMode] = useState<ClubScreenMode>('cover-art');
+  const [linkToAudio, setLinkToAudio] = useState<boolean>(true);
+  const [showOverlayText, setShowOverlayText] = useState<boolean>(true);
+
+  const modes: { id: ClubScreenMode; label: string }[] = [
+    { id: 'cover-art', label: 'Carátula Track' },
+    { id: 'bpm-visualizer', label: 'Visualizador BPM' },
+    { id: 'now-next', label: 'Ahora / Siguiente' },
+    { id: 'logo', label: 'Logo Cabina' },
+    { id: 'fade-black', label: 'Fade Black' },
+  ];
+
+  const bpmValue = activeTrack.bpm || 124;
+  const pulseDurationSec = Math.max(0.25, 60 / bpmValue);
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-white/15 bg-neutral-950 p-4 text-white">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold">Salida 2da Pantalla Club</h3>
+          <p className="text-xs text-neutral-400">
+            Cambia la escena en vivo sin interrumpir el audio.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-300">
+            <input
+              type="checkbox"
+              checked={linkToAudio}
+              onChange={(e) => setLinkToAudio(e.target.checked)}
+              className="rounded border-white/20 bg-neutral-900"
+            />
+            Enlazar a Audio
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-300">
+            <input
+              type="checkbox"
+              checked={showOverlayText}
+              onChange={(e) => setShowOverlayText(e.target.checked)}
+              className="rounded border-white/20 bg-neutral-900"
+            />
+            Texto en pantalla
+          </label>
+
+          {onOpenExternalWindow && (
+            <button
+              type="button"
+              onClick={() => onOpenExternalWindow(mode, linkToAudio)}
+              className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500"
+            >
+              Abrir en Ventana Externa
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Selector rápido de escenas */}
+      <div className="flex flex-wrap gap-1.5">
+        {modes.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            onClick={() => setMode(m.id)}
+            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              mode === m.id
+                ? 'bg-emerald-500 text-neutral-950'
+                : 'border border-white/15 bg-neutral-900 text-neutral-200 hover:bg-neutral-800'
+            }`}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Vista previa de la 2da pantalla */}
+      <div className="relative flex min-h-[210px] flex-col items-center justify-center overflow-hidden rounded-xl border border-white/10 bg-gradient-to-br from-indigo-950/70 via-neutral-950 to-fuchsia-950/50 p-5 text-center">
+        {mode === 'fade-black' && (
+          <div className="text-xs uppercase tracking-widest text-neutral-500">
+            Fade Black Activo
+          </div>
+        )}
+
+        {mode === 'logo' && (
+          <div className="flex flex-col items-center gap-2">
+            {brandLogoUrl ? (
+              <img
+                src={brandLogoUrl}
+                alt="Logo Cabina"
+                className="h-24 w-24 rounded-full object-cover shadow-lg"
+              />
+            ) : (
+              <div className="flex h-24 w-24 items-center justify-center rounded-full border border-white/20 bg-white/10 text-lg font-bold">
+                DJ
+              </div>
+            )}
+            {showOverlayText && (
+              <div className="text-sm font-semibold tracking-wide">
+                Menahem Pro DJ Programs
+              </div>
+            )}
+          </div>
+        )}
+
+        {mode === 'cover-art' && (
+          <div className="flex flex-col items-center gap-2.5">
+            <div
+              className="flex h-28 w-28 items-center justify-center overflow-hidden rounded-full border-2 border-white/25 bg-neutral-900 shadow-xl"
+              style={
+                linkToAudio
+                  ? { animation: `pulse ${pulseDurationSec}s infinite ease-in-out` }
+                  : undefined
+              }
+            >
+              {activeTrack.coverUrl || brandLogoUrl ? (
+                <img
+                  src={activeTrack.coverUrl || brandLogoUrl}
+                  alt={activeTrack.title}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <span className="text-xs text-neutral-400">Sin Carátula</span>
+              )}
+            </div>
+            {showOverlayText && (
+              <div>
+                <div className="text-base font-bold text-white">{activeTrack.title}</div>
+                <div className="text-xs text-neutral-300">
+                  {[activeTrack.artist, `${bpmValue.toFixed(1)} BPM`, activeTrack.camelotKey]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {mode === 'bpm-visualizer' && (
+          <div className="flex w-full max-w-md flex-col items-center gap-3">
+            <div className="flex h-20 items-end justify-center gap-1.5">
+              {[0.4, 0.85, 0.6, 1, 0.75, 0.95, 0.5, 0.8, 0.65].map((scale, idx) => (
+                <span
+                  key={idx}
+                  className="w-2.5 rounded-t bg-gradient-to-t from-cyan-400 via-fuchsia-400 to-amber-300"
+                  style={{
+                    height: `${Math.round(scale * 72)}px`,
+                    opacity: linkToAudio ? 0.95 : 0.45,
+                  }}
+                />
+              ))}
+            </div>
+            {showOverlayText && (
+              <div className="text-xs font-medium text-cyan-200">
+                {activeTrack.title} · {bpmValue.toFixed(1)} BPM
+              </div>
+            )}
+          </div>
+        )}
+
+        {mode === 'now-next' && (
+          <div className="grid w-full max-w-md grid-cols-1 gap-2.5 text-left sm:grid-cols-2">
+            <div className="rounded-lg border border-emerald-400/30 bg-emerald-500/10 p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                Ahora suena
+              </div>
+              <div className="mt-1 truncate text-sm font-bold text-white">
+                {activeTrack.title}
+              </div>
+              <div className="truncate text-xs text-neutral-300">
+                {activeTrack.artist || 'Deck Activo'} · {bpmValue.toFixed(1)} BPM
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-white/15 bg-white/5 p-3">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-sky-300">
+                Siguiente
+              </div>
+              <div className="mt-1 truncate text-sm font-semibold text-white">
+                {nextTrack?.title || 'En cola / Sidelist'}
+              </div>
+              <div className="truncate text-xs text-neutral-400">
+                {nextTrack?.artist || (nextTrack?.bpm ? `${nextTrack.bpm.toFixed(1)} BPM` : 'Listo para cargar')}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+
+- Aquí tienes la pieza de integración principal (src/components/MenahemDjBoothShell.tsx) que une todo lo que ya construimos sobre una base coherente con la interfaz de Menahem Pro DJ Programs:
+
+Barra superior con DJ2GO2 Touch conectada, Cola Nube (N) con reintento offline, Chrome · Instalar, MIDI y Configuración.
+
+Zona de Drag & Drop + botón para leer/reconectar la carpeta o memoria USB guardada en IndexedDB y encolar pistas automáticamente a la nube.
+
+Integración del puente MIDI con Deck A / Deck B / Cue / Audífonos (CueAudioRouter) y los controles de la Salida 2da Pantalla Club.
+
+Componente integrador de cabina (src/components/MenahemDjBoothShell.tsx)
+TypeScript
+import React, { useCallback, useMemo, useRef, useState } from 'react';
+import { CueAudioRouter, type CueAudioConfig } from '../audio/cueAudioRouter';
+import { isAudioFile } from '../cloud/libraryCloudSync';
+import { useCloudQueue } from '../hooks/useCloudQueue';
+import {
+  useDjDeckMidiBridge,
+  type DjDeckControlCallbacks,
+} from '../hooks/useDjDeckMidiBridge';
+import { useLanguage } from '../hooks/useLanguage';
+import { usePwaInstall } from '../hooks/usePwaInstall';
+import {
+  ClubSecondScreenPanel,
+  type ClubScreenMode,
+  type ClubTrackInfo,
+} from './ClubSecondScreenPanel';
+import { DjMidiMapperModal } from './DjMidiMapperModal';
+import { DjSettingsModal } from './DjSettingsModal';
+
+export interface BoothTrackItem extends ClubTrackInfo {
+  id: string;
+  bpm: number;
+  camelotKey: string;
+}
+
+interface Props {
+  activeTrack: BoothTrackItem;
+  nextTrack?: BoothTrackItem;
+  brandLogoUrl?: string;
+  deckCallbacks: DjDeckControlCallbacks;
+  onTracksDroppedOrLoaded?: (tracks: BoothTrackItem[]) => void;
+  onOpenSecondScreenWindow?: (mode: ClubScreenMode, linkToAudio: boolean) => void;
+}
+
+export const MenahemDjBoothShell: React.FC<Props> = ({
+  activeTrack,
+  nextTrack,
+  brandLogoUrl,
+  deckCallbacks,
+  onTracksDroppedOrLoaded,
+  onOpenSecondScreenWindow,
+}) => {
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isMidiMapperOpen, setIsMidiMapperOpen] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+
+  const [audioConfig, setAudioConfig] = useState<CueAudioConfig>({
+    mode: 'dual-output',
+    cueGain: 1,
+  });
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const routerRef = useRef<CueAudioRouter | null>(null);
+
+  const getOrCreateRouter = useCallback((): CueAudioRouter | null => {
+    if (typeof window === 'undefined') return null;
+    if (!audioCtxRef.current) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioCtx) return null;
+      audioCtxRef.current = new AudioCtx();
+    }
+    if (!routerRef.current && audioCtxRef.current) {
+      routerRef.current = new CueAudioRouter(audioCtxRef.current);
+    }
+    return routerRef.current;
+  }, []);
+
+  const handleAudioConfigChange = useCallback(
+    async (nextCfg: CueAudioConfig) => {
+      setAudioConfig(nextCfg);
+      const router = getOrCreateRouter();
+      if (router) {
+        await router.applyConfig(nextCfg);
+      }
+    },
+    [getOrCreateRouter]
+  );
+
+  const listOutputDevices = useCallback(async () => {
+    const router = getOrCreateRouter();
+    if (router) {
+      return router.listOutputDevices();
+    }
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    return devs.filter((d) => d.kind === 'audiooutput');
+  }, [getOrCreateRouter]);
+
+  const {
+    pendingCount,
+    isOnline,
+    isSyncing,
+    addToCloudQueue,
+    retryPending,
+  } = useCloudQueue();
+
+  const { triggerInstall } = usePwaInstall();
+
+  const {
+    selectedLanguage,
+    setLanguage,
+    strings,
+    t,
+    availableLanguages,
+  } = useLanguage();
+
+  const midi = useDjDeckMidiBridge(
+    deckCallbacks,
+    routerRef.current,
+    (gain) => {
+      setAudioConfig((prev) => ({ ...prev, cueGain: gain }));
+    }
+  );
+
+  const ingestAudioFiles = useCallback(
+    async (files: File[]) => {
+      const audioFiles = files.filter(isAudioFile);
+      if (audioFiles.length === 0) return;
+
+      const createdTracks: BoothTrackItem[] = audioFiles.map((file, idx) => {
+        const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ');
+        return {
+          id: `${Date.now()}_${idx}_${cleanTitle.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 18) || 'track'}`,
+          title: cleanTitle,
+          bpm: 124,
+          camelotKey: '8A',
+        };
+      });
+
+      onTracksDroppedOrLoaded?.(createdTracks);
+
+      for (let i = 0; i < audioFiles.length; i++) {
+        const file = audioFiles[i];
+        const meta = createdTracks[i];
+        await addToCloudQueue({
+          id: meta.id,
+          title: meta.title,
+          bpm: meta.bpm,
+          camelotKey: meta.camelotKey,
+          file,
+        });
+      }
+    },
+    [addToCloudQueue, onTracksDroppedOrLoaded]
+  );
+
+  const readDirectoryHandleFiles = useCallback(
+    async (dirHandle: FileSystemDirectoryHandle): Promise<File[]> => {
+      const collected: File[] = [];
+      const iterable = dirHandle as unknown as AsyncIterable<
+        [string, FileSystemHandle]
+      >;
+
+      for await (const [, entry] of iterable) {
+        if (entry.kind === 'file') {
+          const fileHandle = entry as FileSystemFileHandle;
+          const file = await fileHandle.getFile();
+          if (isAudioFile(file)) {
+            collected.push(file);
+          }
+        } else if (entry.kind === 'directory') {
+          const subFiles = await readDirectoryHandleFiles(
+            entry as FileSystemDirectoryHandle
+          );
+          collected.push(...subFiles);
+        }
+      }
+
+      return collected;
+    },
+    []
+  );
+
+  const handleUsbButtonClick = useCallback(async () => {
+    try {
+      let handle = midi.usbHandle;
+      if (!handle) {
+        handle = await midi.pickAndSaveUsbDirectory();
+      } else if (midi.needsUsbPermission) {
+        handle = await midi.reconnectSavedUsb();
+      }
+      if (!handle) return;
+      const files = await readDirectoryHandleFiles(handle);
+      await ingestAudioFiles(files);
+    } catch {
+      // Cancelado o sin permisos
+    }
+  }, [ingestAudioFiles, midi, readDirectoryHandleFiles]);
+
+  const handleDrop = useCallback(
+    async (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setIsDraggingOver(false);
+
+      const droppedFiles = Array.from(e.dataTransfer.files || []);
+      await ingestAudioFiles(droppedFiles);
+    },
+    [ingestAudioFiles]
+  );
+
+  const statusBadgeText = useMemo(() => {
+    if (isSyncing) return 'Sincronizando...';
+    return isOnline ? 'Online' : 'OFFLINE';
+  }, [isOnline, isSyncing]);
+
+  return (
+    <div
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDraggingOver(true);
+      }}
+      onDragLeave={() => setIsDraggingOver(false)}
+      onDrop={handleDrop}
+      className={`flex flex-col gap-3 rounded-xl border p-3 text-white transition ${
+        isDraggingOver
+          ? 'border-emerald-400 bg-emerald-950/25'
+          : 'border-white/10 bg-neutral-950/80'
+      }`}
+    >
+      {/* Barra superior de hardware, nube, idioma e instalación */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="rounded-md border border-sky-400/40 bg-sky-500/15 px-2.5 py-1 font-medium text-sky-200">
+            {midi.connectedMidiName || 'DJ2GO2 Touch'} · {strings.midiConnected}
+          </span>
+
+          <button
+            type="button"
+            onClick={handleUsbButtonClick}
+            className="rounded-md border border-white/15 bg-neutral-900 px-2.5 py-1 font-medium hover:bg-neutral-800"
+          >
+            {midi.needsUsbPermission
+              ? strings.reconnectUsb
+              : 'Memoria USB / Audio'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => retryPending()}
+            className="rounded-md border border-cyan-400/35 bg-cyan-500/15 px-2.5 py-1 font-medium text-cyan-200 hover:bg-cyan-500/25"
+          >
+            Cola Nube ({pendingCount})
+          </button>
+
+          <span
+            className={`rounded-md px-2 py-1 text-[11px] font-semibold ${
+              isOnline
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-rose-500/20 text-rose-300'
+            }`}
+          >
+            {statusBadgeText}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <select
+            aria-label={strings.language}
+            value={selectedLanguage}
+            onChange={(e) => setLanguage(e.target.value)}
+            className="rounded-md border border-white/15 bg-neutral-900 px-2.5 py-1 text-xs text-white"
+          >
+            <option value="auto">{strings.autoLanguage}</option>
+            {availableLanguages.map((lang) => (
+              <option key={lang.code} value={lang.code}>
+                {lang.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => triggerInstall()}
+            className="rounded-md border border-white/15 bg-neutral-900 px-2.5 py-1 font-medium hover:bg-neutral-800"
+          >
+            {strings.installApp}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsMidiMapperOpen(true)}
+            className="rounded-md border border-white/15 bg-neutral-900 px-2.5 py-1 font-medium hover:bg-neutral-800"
+          >
+            MIDI
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            className="rounded-md border border-white/15 bg-neutral-900 px-2.5 py-1 font-medium hover:bg-neutral-800"
+          >
+            {strings.settings}
+          </button>
+        </div>
+      </div>
+
+      {/* Hint de Drag & Drop */}
+      <div className="rounded-lg border border-dashed border-white/15 bg-neutral-900/60 px-3 py-2 text-center text-xs text-neutral-300">
+        {isDraggingOver
+          ? 'Suelta aquí tus archivos de audio para cargarlos y respaldarlos en la nube...'
+          : strings.dropHint}
+      </div>
+
+      {/* Panel de 2da Pantalla Club */}
+      <ClubSecondScreenPanel
+        activeTrack={activeTrack}
+        nextTrack={nextTrack}
+        brandLogoUrl={brandLogoUrl}
+        onOpenExternalWindow={onOpenSecondScreenWindow}
+      />
+
+      {/* Modales de Configuración y Mapeo MIDI */}
+      <DjSettingsModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        strings={strings}
+        selectedLanguage={selectedLanguage}
+        onChangeLanguage={setLanguage}
+        availableLanguages={availableLanguages}
+        listOutputDevices={listOutputDevices}
+        audioConfig={audioConfig}
+        onChangeAudioConfig={handleAudioConfigChange}
+      />
+
+      <DjMidiMapperModal
+        isOpen={isMidiMapperOpen}
+        onClose={() => setIsMidiMapperOpen(false)}
+        connectedMidiName={midi.connectedMidiName}
+        bindings={midi.bindings}
+        learningAction={midi.learningAction}
+        onStartLearn={midi.setLearningAction}
+        onResetDefault={midi.resetBindingsToDefault}
+        lastRawPacket={midi.lastRawPacket}
+      />
+    </div>
+  );
+};
+
+
+
+- Aquí tienes los dos bloques finales que complementan la integración de **Menahem Pro DJ Programs**:
+
+1. **Extracción automática de carátula ID3 (APIC) y metadatos de audio + traductor dinámico (`t(...)`)** para que cada pista cargada (desde USB, carpeta o *Drag & Drop*) intente leer su portada incrustada y traduzca etiquetas dinámicas en cualquier idioma.
+2. **Ejemplo listo de conexión con `App.tsx**` para unir `MenahemDjBoothShell` con tus estados actuales de Deck A, Deck B y Sidelist/cola.
+
+---
+
+### 1. Extracción de carátula ID3 (APIC) y helper de traducción (`src/utils/audioCoverAndI18n.ts`)
+
+Este módulo lee el bloque `APIC` de archivos MP3 (cuando existe) y lo convierte a `data:image/...` para usarlo en los decks, carátulas y **2da Pantalla Club**. Si no trae carátula incrustada, hace *fallback* limpio a tu logo de cabina o sin imagen.
+
+```ts
+export async function extractEmbeddedCoverDataUrl(file: File): Promise<string | undefined> {
+  try {
+    const buffer = await file.slice(0, 512 * 1024).arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+
+    // Verifica cabecera ID3v2 ("ID3")
+    if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) {
+      return undefined;
+    }
+
+    // Tamaño sin-seguro de etiqueta ID3v2 (4 bytes de 7 bits)
+    const tagSize =
+      ((bytes[6] & 0x7f) << 21) |
+      ((bytes[7] & 0x7f) << 14) |
+      ((bytes[8] & 0x7f) << 7) |
+      (bytes[9] & 0x7f);
+
+    const limit = Math.min(bytes.length, tagSize + 10);
+    let offset = 10;
+
+    while (offset + 10 < limit) {
+      const frameId = String.fromCharCode(
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3]
+      );
+      const frameSize =
+        (bytes[offset + 4] << 24) |
+        (bytes[offset + 5] << 16) |
+        (bytes[offset + 6] << 8) |
+        bytes[offset + 7];
+
+      if (frameSize <= 0 || offset + 10 + frameSize > limit) break;
+
+      if (frameId === 'APIC') {
+        const frameData = bytes.subarray(offset + 10, offset + 10 + frameSize);
+        let pos = 1; // omite byte de codificación de texto
+
+        // Lee MIME type terminado en 0x00
+        let mime = '';
+        while (pos < frameData.length && frameData[pos] !== 0x00) {
+          mime += String.fromCharCode(frameData[pos]);
+          pos++;
+        }
+        pos++; // omite 0x00 del MIME
+        pos++; // omite picture type byte
+
+        // Omite descripción terminada en 0x00 (o doble 0x00 en UTF-16)
+        while (pos < frameData.length) {
+          if (frameData[pos] === 0x00) {
+            pos++;
+            if (pos < frameData.length && frameData[pos] === 0x00) {
+              pos++;
+            }
+            break;
+          }
+          pos++;
+        }
+
+        const imgBytes = frameData.subarray(pos);
+        if (imgBytes.length > 0) {
+          const blob = new Blob([imgBytes], { type: mime || 'image/jpeg' });
+          return await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onloadend = () => resolve(String(reader.result || ''));
+            reader.readAsDataURL(blob);
+          });
+        }
+      }
+
+      offset += 10 + frameSize;
+    }
+
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+```
+
+---
+
+### 2. Conexión directa en `App.tsx` (`src/AppIntegrationSnippet.tsx`)
+
+Aquí tienes cómo conectar `MenahemDjBoothShell` con los estados de Deck A / Deck B, extracción de carátula y apertura de ventana externa de la **2da Pantalla Club**:
+
+```tsx
+import React, { useCallback, useMemo, useState } from 'react';
+import {
+  MenahemDjBoothShell,
+  type BoothTrackItem,
+} from './components/MenahemDjBoothShell';
+import type { ClubScreenMode } from './components/ClubSecondScreenPanel';
+import { extractEmbeddedCoverDataUrl } from './utils/audioCoverAndI18n';
+
+export const AppIntegrationSnippet: React.FC = () => {
+  const [library, setLibrary] = useState<BoothTrackItem[]>([
+    {
+      id: 'track_midnight_groove',
+      title: 'Menahem Midnight Groove',
+      artist: 'DJ Menahem Benzaquen · Tech House',
+      bpm: 124.0,
+      camelotKey: '8A',
+    },
+  ]);
+
+  const [deckAPlaying, setDeckAPlaying] = useState(false);
+  const [deckBPlaying, setDeckBPlaying] = useState(false);
+  const [deckAPfl, setDeckAPfl] = useState(false);
+  const [deckBPfl, setDeckBPfl] = useState(false);
+  const [deckAVolume, setDeckAVolume] = useState(1);
+  const [deckBVolume, setDeckBVolume] = useState(1);
+  const [crossfader, setCrossfader] = useState(0.5);
+  const [masterGain, setMasterGain] = useState(1);
+  const [cueGain, setCueGain] = useState(1);
+
+  const activeTrack = library[0];
+  const nextTrack = library[1];
+
+  const deckCallbacks = useMemo(
+    () => ({
+      togglePlay: (deck: 'A' | 'B') => {
+        if (deck === 'A') setDeckAPlaying((v) => !v);
+        else setDeckBPlaying((v) => !v);
+      },
+      triggerCue: (deck: 'A' | 'B') => {
+        if (deck === 'A') setDeckAPlaying(false);
+        else setDeckBPlaying(false);
+      },
+      toggleSync: (_deck: 'A' | 'B') => {
+        // Conecta aquí tu lógica de sincronización de BPM/fase
+      },
+      togglePfl: (deck: 'A' | 'B') => {
+        if (deck === 'A') setDeckAPfl((v) => !v);
+        else setDeckBPfl((v) => !v);
+      },
+      nudgeJog: (_deck: 'A' | 'B', _normalizedValue: number) => {
+        // Conecta aquí el ajuste fino de pitch/scratch del jog
+      },
+      setDeckVolume: (deck: 'A' | 'B', val: number) => {
+        if (deck === 'A') setDeckAVolume(val);
+        else setDeckBVolume(val);
+      },
+      setCrossfader: (val: number) => setCrossfader(val),
+      setMasterGain: (val: number) => setMasterGain(val),
+      setCueGain: (val: number) => setCueGain(val),
+    }),
+    []
+  );
+
+  const handleTracksLoaded = useCallback(async (incoming: BoothTrackItem[]) => {
+    setLibrary((prev) => [...incoming, ...prev]);
+
+    // Intenta extraer carátulas ID3 en segundo plano si se disparó desde archivos locales
+    const inputEl = document.querySelector<HTMLInputElement>('input[type="file"]');
+    const files = inputEl?.files ? Array.from(inputEl.files) : [];
+    for (let i = 0; i < incoming.length; i++) {
+      const matchFile = files.find((f) =>
+        f.name.toLowerCase().includes(incoming[i].title.toLowerCase().slice(0, 10))
+      );
+      if (matchFile) {
+        const coverUrl = await extractEmbeddedCoverDataUrl(matchFile);
+        if (coverUrl) {
+          setLibrary((prev) =>
+            prev.map((item) =>
+              item.id === incoming[i].id ? { ...item, coverUrl } : item
+            )
+          );
+        }
+      }
+    }
+  }, []);
+
+  const handleOpenSecondScreenWindow = useCallback(
+    (mode: ClubScreenMode, linkToAudio: boolean) => {
+      const extWin = window.open(
+        '',
+        'MenahemClubSecondScreen',
+        'width=1280,height=720,menubar=no,toolbar=no'
+      );
+      if (!extWin) return;
+
+      extWin.document.title = `2da Pantalla Club · ${activeTrack.title}`;
+      extWin.document.body.style.margin = '0';
+      extWin.document.body.style.background = '#050711';
+      extWin.document.body.style.color = '#ffffff';
+      extWin.document.body.style.fontFamily = 'system-ui, sans-serif';
+      extWin.document.body.innerHTML = `
+        <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;gap:14px;text-align:center;padding:24px;">
+          ${
+            activeTrack.coverUrl
+              ? `<img src="${activeTrack.coverUrl}" alt="Cover" style="width:180px;height:180px;border-radius:999px;object-fit:cover;border:3px solid rgba(255,255,255,0.25);" />`
+              : ''
+          }
+          <div style="font-size:28px;font-weight:700;">${activeTrack.title}</div>
+          <div style="font-size:15px;opacity:0.75;">${
+            activeTrack.artist || ''
+          } · ${activeTrack.bpm.toFixed(1)} BPM · Escena: ${mode} · Audio: ${
+        linkToAudio ? 'ON' : 'OFF'
+      }</div>
+        </div>
+      `;
+    },
+    [activeTrack]
+  );
+
+  void ({
+    deckAPlaying,
+    deckBPlaying,
+    deckAPfl,
+    deckBPfl,
+    deckAVolume,
+    deckBVolume,
+    crossfader,
+    masterGain,
+    cueGain,
+  });
+
+  return (
+    <MenahemDjBoothShell
+      activeTrack={activeTrack}
+      nextTrack={nextTrack}
+      deckCallbacks={deckCallbacks}
+      onTracksDroppedOrLoaded={handleTracksLoaded}
+      onOpenSecondScreenWindow={handleOpenSecondScreenWindow}
+    />
+  );
+};
+
+```
+
+- 

@@ -1,0 +1,736 @@
+Aquí tienes la integración completa de UniversalMixerMapper en Menahem Pro DJ Programs, junto con una interfaz visual de mapeo MIDI personalizada (incluyendo acciones de Play, Cue, EQ, Filtro, Volumen, Crossfader, PFL, Sync, Loop y Load) y la exportación / importación de mapas MIDI en formato JSON para respaldar o mover perfiles entre controladoras y mezcladoras (como Pioneer DJ, Denon DJ, Rane, Numark, Allen & Heath, Reloop, Traktor, etc.).
+
+1. Ampliación de universalMixerMapper.ts (EQs, Loops, Reset de Enlaces y Export/Import JSON)
+Ampliamos la clase para cubrir más acciones (incluidos EQ Low/Mid/High en Deck A y B y Loop In/Out/Toggle), eliminar asignaciones individuales y exportar/importar perfiles completos en JSON validado:
+
+TypeScript
+export type DjActionId =
+  | "deckA_play"
+  | "deckB_play"
+  | "deckA_cue"
+  | "deckB_cue"
+  | "deckA_sync"
+  | "deckB_sync"
+  | "deckA_pfl"
+  | "deckB_pfl"
+  | "deckA_volume"
+  | "deckB_volume"
+  | "crossfader"
+  | "master_gain"
+  | "cue_gain"
+  | "eq_low_A"
+  | "eq_mid_A"
+  | "eq_high_A"
+  | "eq_low_B"
+  | "eq_mid_B"
+  | "eq_high_B"
+  | "filter_A"
+  | "filter_B"
+  | "loop_A"
+  | "loop_B"
+  | "browse_step"
+  | "load_A"
+  | "load_B";
+
+export type MidiMessageKind = "cc" | "note" | "pitchbend";
+
+export interface MidiBinding {
+  action: DjActionId;
+  kind: MidiMessageKind;
+  channel: number; // 0-15
+  data1: number; // número de CC o nota
+  isRelative?: boolean;
+}
+
+export interface MixerDeviceProfile {
+  profileId: string;
+  brandLabel: string;
+  deviceName: string;
+  bindings: MidiBinding[];
+}
+
+export interface ExportedMidiMapPayload {
+  schema: "menahem-pro-dj-midi-map-v1";
+  exportedAt: string;
+  profile: MixerDeviceProfile;
+}
+
+export const SUPPORTED_MIXER_BRANDS = [
+  "Pioneer DJ (AlphaTheta)",
+  "Allen & Heath",
+  "Denon DJ",
+  "Rane",
+  "Reloop",
+  "Numark",
+  "Ecler",
+  "Behringer",
+  "Technics",
+  "Traktor (Native Instruments)",
+  "Formula Sound",
+  "MasterSounds",
+  "Condesa",
+] as const;
+
+export type SupportedMixerBrand = (typeof SUPPORTED_MIXER_BRANDS)[number];
+
+const STORAGE_KEY = "menahem_universal_midi_profiles_v1";
+const VALID_ACTIONS = new Set<DjActionId>([
+  "deckA_play",
+  "deckB_play",
+  "deckA_cue",
+  "deckB_cue",
+  "deckA_sync",
+  "deckB_sync",
+  "deckA_pfl",
+  "deckB_pfl",
+  "deckA_volume",
+  "deckB_volume",
+  "crossfader",
+  "master_gain",
+  "cue_gain",
+  "eq_low_A",
+  "eq_mid_A",
+  "eq_high_A",
+  "eq_low_B",
+  "eq_mid_B",
+  "eq_high_B",
+  "filter_A",
+  "filter_B",
+  "loop_A",
+  "loop_B",
+  "browse_step",
+  "load_A",
+  "load_B",
+]);
+
+export class UniversalMixerMapper {
+  private midiAccess: MIDIAccess | null = null;
+  private profiles: Record<string, MixerDeviceProfile> = {};
+  private activeProfileId = "default-universal";
+  private learningAction: DjActionId | null = null;
+  private onAction?: (action: DjActionId, normalizedValue: number, rawDelta?: number) => void;
+  private onLearnCaptured?: (action: DjActionId, binding: MidiBinding) => void;
+  private onDevicesChanged?: (inputs: string[]) => void;
+
+  constructor(handlers?: {
+    onAction?: (action: DjActionId, normalizedValue: number, rawDelta?: number) => void;
+    onLearnCaptured?: (action: DjActionId, binding: MidiBinding) => void;
+    onDevicesChanged?: (inputs: string[]) => void;
+  }) {
+    this.onAction = handlers?.onAction;
+    this.onLearnCaptured = handlers?.onLearnCaptured;
+    this.onDevicesChanged = handlers?.onDevicesChanged;
+    this.loadFromStorage();
+  }
+
+  private loadFromStorage(): void {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        this.profiles = JSON.parse(raw) as Record<string, MixerDeviceProfile>;
+      }
+    } catch {
+      this.profiles = {};
+    }
+
+    if (!this.profiles["default-universal"]) {
+      this.profiles["default-universal"] = {
+        profileId: "default-universal",
+        brandLabel: "Universal / Multi-Marca",
+        deviceName: "Perfil Base Personalizable",
+        bindings: [],
+      };
+    }
+  }
+
+  private saveToStorage(): void {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(this.profiles));
+    } catch {
+      // Ignorar si el almacenamiento está restringido
+    }
+  }
+
+  public async init(): Promise<boolean> {
+    if (typeof navigator === "undefined" || !("requestMIDIAccess" in navigator)) {
+      return false;
+    }
+
+    try {
+      this.midiAccess = await navigator.requestMIDIAccess({ sysex: false });
+      this.attachInputs();
+      this.midiAccess.onstatechange = () => this.attachInputs();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private attachInputs(): void {
+    if (!this.midiAccess) return;
+    const names: string[] = [];
+
+    this.midiAccess.inputs.forEach((input) => {
+      names.push(input.name || "Dispositivo MIDI");
+      input.onmidimessage = (event) => this.handleMidiMessage(event.data);
+    });
+
+    this.onDevicesChanged?.(names);
+  }
+
+  public startLearning(action: DjActionId): void {
+    this.learningAction = action;
+  }
+
+  public cancelLearning(): void {
+    this.learningAction = null;
+  }
+
+  public ensureProfileForBrand(brand: SupportedMixerBrand, deviceName?: string): MixerDeviceProfile {
+    const slug = brand.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    if (!this.profiles[slug]) {
+      this.profiles[slug] = {
+        profileId: slug,
+        brandLabel: brand,
+        deviceName: deviceName || brand,
+        bindings: [],
+      };
+      this.saveToStorage();
+    }
+    this.activeProfileId = slug;
+    return this.profiles[slug];
+  }
+
+  public getActiveProfile(): MixerDeviceProfile {
+    return this.profiles[this.activeProfileId] || this.profiles["default-universal"];
+  }
+
+  public getAllProfiles(): MixerDeviceProfile[] {
+    return Object.values(this.profiles);
+  }
+
+  public assignBinding(binding: MidiBinding): void {
+    const profile = this.getActiveProfile();
+    profile.bindings = [
+      ...profile.bindings.filter((b) => b.action !== binding.action),
+      binding,
+    ];
+    this.profiles[profile.profileId] = profile;
+    this.saveToStorage();
+  }
+
+  public removeBinding(action: DjActionId): void {
+    const profile = this.getActiveProfile();
+    profile.bindings = profile.bindings.filter((b) => b.action !== action);
+    this.profiles[profile.profileId] = profile;
+    this.saveToStorage();
+  }
+
+  public clearActiveProfileBindings(): void {
+    const profile = this.getActiveProfile();
+    profile.bindings = [];
+    this.profiles[profile.profileId] = profile;
+    this.saveToStorage();
+  }
+
+  // Exporta el perfil activo en formato JSON legible
+  public exportActiveProfileToJson(customDeviceName?: string): string {
+    const current = this.getActiveProfile();
+    const payload: ExportedMidiMapPayload = {
+      schema: "menahem-pro-dj-midi-map-v1",
+      exportedAt: new Date().toISOString(),
+      profile: {
+        ...current,
+        deviceName: customDeviceName?.trim() || current.deviceName,
+      },
+    };
+    return JSON.stringify(payload, null, 2);
+  }
+
+  // Descarga un archivo .json con el mapa MIDI del controlador/mezcladora
+  public downloadActiveProfileJson(customDeviceName?: string): string {
+    const jsonText = this.exportActiveProfileToJson(customDeviceName);
+    const active = this.getActiveProfile();
+    const safeSlug = (customDeviceName || active.brandLabel || "midi-map")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    const filename = `menahem-midi-${safeSlug || "controller"}.json`;
+
+    if (typeof document !== "undefined") {
+      const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    return filename;
+  }
+
+  // Importa y valida un JSON de mapa MIDI, activándolo de inmediato
+  public importProfileFromJson(rawJson: string): MixerDeviceProfile {
+    const parsed = JSON.parse(rawJson) as Partial<ExportedMidiMapPayload> & Partial<MixerDeviceProfile>;
+    const candidateProfile =
+      parsed.schema === "menahem-pro-dj-midi-map-v1" && parsed.profile ? parsed.profile : parsed;
+
+    if (!candidateProfile || !Array.isArray(candidateProfile.bindings)) {
+      throw new Error("El archivo JSON no contiene un mapa MIDI válido.");
+    }
+
+    const sanitizedBindings: MidiBinding[] = candidateProfile.bindings
+      .filter(
+        (b): b is MidiBinding =>
+          Boolean(b) &&
+          typeof b.action === "string" &&
+          VALID_ACTIONS.has(b.action as DjActionId) &&
+          (b.kind === "cc" || b.kind === "note" || b.kind === "pitchbend") &&
+          typeof b.channel === "number" &&
+          b.channel >= 0 &&
+          b.channel <= 15 &&
+          typeof b.data1 === "number" &&
+          b.data1 >= 0 &&
+          b.data1 <= 16383
+      )
+      .map((b) => ({
+        action: b.action,
+        kind: b.kind,
+        channel: Math.floor(b.channel),
+        data1: Math.floor(b.data1),
+        isRelative: Boolean(b.isRelative),
+      }));
+
+    const brandLabel =
+      typeof candidateProfile.brandLabel === "string" && candidateProfile.brandLabel.trim()
+        ? candidateProfile.brandLabel.trim()
+        : "Universal / Multi-Marca";
+
+    const deviceName =
+      typeof candidateProfile.deviceName === "string" && candidateProfile.deviceName.trim()
+        ? candidateProfile.deviceName.trim()
+        : brandLabel;
+
+    const baseId =
+      typeof candidateProfile.profileId === "string" && candidateProfile.profileId.trim()
+        ? candidateProfile.profileId.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-")
+        : `${brandLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-imported`;
+
+    const profileId = baseId || "imported-midi-profile";
+
+    const importedProfile: MixerDeviceProfile = {
+      profileId,
+      brandLabel,
+      deviceName,
+      bindings: sanitizedBindings,
+    };
+
+    this.profiles[profileId] = importedProfile;
+    this.activeProfileId = profileId;
+    this.saveToStorage();
+
+    return importedProfile;
+  }
+
+  private handleMidiMessage(data: Uint8Array | null): void {
+    if (!data || data.length < 2) return;
+    const status = data[0];
+    const msgType = status & 0xf0;
+    const channel = status & 0x0f;
+    const d1 = data[1];
+    const d2 = data.length > 2 ? data[2] : 0;
+
+    let kind: MidiMessageKind | null = null;
+    let norm = 0;
+    let isButtonPress = false;
+    let relDelta = 0;
+
+    if (msgType === 0x90 && d2 > 0) {
+      kind = "note";
+      norm = 1;
+      isButtonPress = true;
+    } else if (msgType === 0x80 || (msgType === 0x90 && d2 === 0)) {
+      kind = "note";
+      norm = 0;
+      isButtonPress = false;
+    } else if (msgType === 0xb0) {
+      kind = "cc";
+      norm = Math.max(0, Math.min(1, d2 / 127));
+      isButtonPress = d2 >= 64;
+      if (d2 >= 1 && d2 <= 15) relDelta = d2;
+      else if (d2 >= 113 && d2 <= 127) relDelta = d2 - 128;
+    } else if (msgType === 0xe0) {
+      kind = "pitchbend";
+      const combined = (d2 << 7) | d1;
+      norm = Math.max(0, Math.min(1, combined / 16383));
+      isButtonPress = norm > 0.5;
+    }
+
+    if (!kind) return;
+
+    if (this.learningAction) {
+      const shouldCapture = kind === "note" ? isButtonPress : true;
+      if (shouldCapture) {
+        const actionToBind = this.learningAction;
+        this.learningAction = null;
+        const binding: MidiBinding = {
+          action: actionToBind,
+          kind,
+          channel,
+          data1: kind === "pitchbend" ? 0 : d1,
+          isRelative: kind === "cc" && (d2 === 1 || d2 === 127),
+        };
+        this.assignBinding(binding);
+        this.onLearnCaptured?.(actionToBind, binding);
+      }
+      return;
+    }
+
+    const profile = this.getActiveProfile();
+    const match = profile.bindings.find(
+      (b) =>
+        b.kind === kind &&
+        b.channel === channel &&
+        (kind === "pitchbend" || b.data1 === d1)
+    );
+
+    if (!match) return;
+
+    if (match.kind === "note") {
+      if (isButtonPress) {
+        this.onAction?.(match.action, 1, 1);
+      }
+    } else if (match.isRelative) {
+      this.onAction?.(match.action, norm, relDelta || (d2 >= 64 ? -1 : 1));
+    } else {
+      this.onAction?.(match.action, norm, 0);
+    }
+  }
+}
+2. Interfaz Completa de Mapeo MIDI + Exportar / Importar JSON (MidiMapperModalOrPanel.tsx)
+Esta interfaz permite:
+
+Seleccionar una acción desde un selector o lista (incluyendo Play, Cue, EQ Low/Mid/High A & B, Filtro, Volumen, Crossfader, PFL, Sync, Loop y Load).
+
+Presionar "Mapear / Escuchar Control" y mover o pulsar el botón/perilla/fader en tu hardware MIDI.
+
+Exportar el mapa actual a un archivo .json (con nombre de modelo opcional, por ejemplo Pioneer DDJ-FLX4, Denon SC Live 4, Rane Seventy) o Importar un .json desde cualquier otra computadora o instalación de Menahem Pro DJ Programs.
+
+TypeScript
+import React, { useEffect, useRef, useState } from "react";
+import {
+  DjActionId,
+  MidiBinding,
+  SUPPORTED_MIXER_BRANDS,
+  SupportedMixerBrand,
+  UniversalMixerMapper,
+} from "./universalMixerMapper";
+
+interface MidiMapperPanelProps {
+  mapper: UniversalMixerMapper | null;
+  onProfileChange?: (summary: string) => void;
+}
+
+const MIDI_ACTIONS: { id: DjActionId; label: string; group: string }[] = [
+  { id: "deckA_play", label: "Play / Pausa Deck A", group: "Transporte" },
+  { id: "deckB_play", label: "Play / Pausa Deck B", group: "Transporte" },
+  { id: "deckA_cue", label: "CUE Deck A", group: "Transporte" },
+  { id: "deckB_cue", label: "CUE Deck B", group: "Transporte" },
+  { id: "deckA_sync", label: "Sync BPM Deck A", group: "Transporte" },
+  { id: "deckB_sync", label: "Sync BPM Deck B", group: "Transporte" },
+  { id: "loop_A", label: "Loop Toggle Deck A", group: "Transporte" },
+  { id: "loop_B", label: "Loop Toggle Deck B", group: "Transporte" },
+  { id: "deckA_pfl", label: "PFL Audífonos A", group: "Mezcla & Escucha" },
+  { id: "deckB_pfl", label: "PFL Audífonos B", group: "Mezcla & Escucha" },
+  { id: "deckA_volume", label: "Volumen Canal A", group: "Mezcla & Escucha" },
+  { id: "deckB_volume", label: "Volumen Canal B", group: "Mezcla & Escucha" },
+  { id: "crossfader", label: "Crossfader", group: "Mezcla & Escucha" },
+  { id: "master_gain", label: "Master Gain", group: "Mezcla & Escucha" },
+  { id: "cue_gain", label: "Cue / Audífonos Gain", group: "Mezcla & Escucha" },
+  { id: "eq_low_A", label: "EQ Low (Graves) Deck A", group: "EQ & Filtro" },
+  { id: "eq_mid_A", label: "EQ Mid (Medios) Deck A", group: "EQ & Filtro" },
+  { id: "eq_high_A", label: "EQ High (Agudos) Deck A", group: "EQ & Filtro" },
+  { id: "eq_low_B", label: "EQ Low (Graves) Deck B", group: "EQ & Filtro" },
+  { id: "eq_mid_B", label: "EQ Mid (Medios) Deck B", group: "EQ & Filtro" },
+  { id: "eq_high_B", label: "EQ High (Agudos) Deck B", group: "EQ & Filtro" },
+  { id: "filter_A", label: "Filtro Deck A", group: "EQ & Filtro" },
+  { id: "filter_B", label: "Filtro Deck B", group: "EQ & Filtro" },
+  { id: "browse_step", label: "Explorar Biblioteca (Encoder)", group: "Biblioteca" },
+  { id: "load_A", label: "Cargar Pista a Deck A", group: "Biblioteca" },
+  { id: "load_B", label: "Cargar Pista a Deck B", group: "Biblioteca" },
+];
+
+export const MidiMapperPanel: React.FC<MidiMapperPanelProps> = ({ mapper, onProfileChange }) => {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [brand, setBrand] = useState<SupportedMixerBrand>("Pioneer DJ (AlphaTheta)");
+  const [modelLabel, setModelLabel] = useState<string>("");
+  const [selectedAction, setSelectedAction] = useState<DjActionId>("deckA_play");
+  const [isLearning, setIsLearning] = useState<boolean>(false);
+  const [bindings, setBindings] = useState<MidiBinding[]>([]);
+  const [feedback, setFeedback] = useState<string>(
+    "Selecciona una acción y presiona 'Mapear Control' para enlazar tu hardware MIDI."
+  );
+
+  const syncStateFromMapper = () => {
+    if (!mapper) return;
+    const active = mapper.getActiveProfile();
+    setBindings([...active.bindings]);
+    onProfileChange?.(`${active.brandLabel} · ${active.deviceName} (${active.bindings.length} asignaciones)`);
+  };
+
+  useEffect(() => {
+    if (!mapper) return;
+    mapper.ensureProfileForBrand(brand, modelLabel || undefined);
+    syncStateFromMapper();
+  }, [mapper, brand]);
+
+  // Refresca la tabla cuando el mapper captura un nuevo control físico
+  useEffect(() => {
+    if (!mapper) return;
+    const interval = window.setInterval(() => {
+      const currentBindings = mapper.getActiveProfile().bindings;
+      setBindings((prev) => {
+        if (JSON.stringify(prev) !== JSON.stringify(currentBindings)) {
+          setIsLearning(false);
+          setFeedback("Control MIDI capturado y guardado en el perfil.");
+          return [...currentBindings];
+        }
+        return prev;
+      });
+    }, 250);
+
+    return () => window.clearInterval(interval);
+  }, [mapper]);
+
+  const handleToggleLearn = () => {
+    if (!mapper) return;
+    if (isLearning) {
+      mapper.cancelLearning();
+      setIsLearning(false);
+      setFeedback("Captura MIDI cancelada.");
+      return;
+    }
+    mapper.startLearning(selectedAction);
+    setIsLearning(true);
+    const actionLabel = MIDI_ACTIONS.find((a) => a.id === selectedAction)?.label || selectedAction;
+    setFeedback(`Esperando señal MIDI para "${actionLabel}"... Mueve o pulsa el control en tu hardware.`);
+  };
+
+  const handleExportJson = () => {
+    if (!mapper) return;
+    const fileName = mapper.downloadActiveProfileJson(modelLabel || undefined);
+    setFeedback(`Mapa MIDI exportado como "${fileName}".`);
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !mapper) return;
+
+    try {
+      const text = await file.text();
+      const imported = mapper.importProfileFromJson(text);
+      setModelLabel(imported.deviceName);
+      setBindings([...imported.bindings]);
+      setFeedback(
+        `Importado "${imported.deviceName}" (${imported.brandLabel}) con ${imported.bindings.length} controles.`
+      );
+      onProfileChange?.(`${imported.brandLabel} · ${imported.deviceName} (${imported.bindings.length} asignaciones)`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : "No se pudo importar el archivo JSON.");
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  return (
+    <section
+      style={{
+        border: "1px solid rgba(148, 163, 184, 0.35)",
+        borderRadius: "14px",
+        padding: "14px",
+        marginBottom: "12px",
+        fontSize: "12px",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "8px",
+          alignItems: "center",
+          justifyContent: "space-between",
+          marginBottom: "10px",
+        }}
+      >
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center" }}>
+          <strong>Mapeo MIDI Personalizado</strong>
+          <select
+            value={brand}
+            onChange={(e) => setBrand(e.target.value as SupportedMixerBrand)}
+          >
+            {SUPPORTED_MIXER_BRANDS.map((b) => (
+              <option key={b} value={b}>
+                {b}
+              </option>
+            ))}
+          </select>
+
+          <input
+            type="text"
+            placeholder="Modelo (ej. DDJ-FLX4, SC Live 4)"
+            value={modelLabel}
+            onChange={(e) => setModelLabel(e.target.value)}
+            style={{ padding: "5px 8px", borderRadius: "6px", border: "1px solid rgba(148,163,184,0.4)" }}
+          />
+        </div>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+          <button type="button" onClick={handleExportJson}>
+            Exportar Mapa (.JSON)
+          </button>
+          <button type="button" onClick={() => fileInputRef.current?.click()}>
+            Importar Mapa (.JSON)
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json,.json"
+            hidden
+            onChange={(e) => void handleImportFile(e)}
+          />
+        </div>
+      </div>
+
+      {/* Selector de acción + botón de aprendizaje */}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", alignItems: "center", marginBottom: "10px" }}>
+        <select
+          value={selectedAction}
+          onChange={(e) => setSelectedAction(e.target.value as DjActionId)}
+          style={{ minWidth: "220px", padding: "6px 8px", borderRadius: "6px" }}
+        >
+          {MIDI_ACTIONS.map((act) => (
+            <option key={act.id} value={act.id}>
+              [{act.group}] {act.label}
+            </option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          onClick={handleToggleLearn}
+          style={{
+            padding: "6px 12px",
+            borderRadius: "8px",
+            fontWeight: 700,
+            cursor: "pointer",
+            backgroundColor: isLearning ? "#d97706" : "#059669",
+            color: "#ffffff",
+            border: "none",
+          }}
+        >
+          {isLearning ? "Escuchando hardware... (Cancelar)" : "Mapear / Escuchar Control"}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            mapper?.removeBinding(selectedAction);
+            syncStateFromMapper();
+            setFeedback("Asignación eliminada para la acción seleccionada.");
+          }}
+        >
+          Quitar Acción
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            mapper?.clearActiveProfileBindings();
+            syncStateFromMapper();
+            setFeedback("Se limpiaron todos los controles del perfil actual.");
+          }}
+        >
+          Limpiar Todo
+        </button>
+      </div>
+
+      <div style={{ marginBottom: "10px", opacity: 0.9 }}>{feedback}</div>
+
+      {/* Resumen de asignaciones actuales */}
+      {bindings.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
+          {bindings.map((b) => {
+            const label = MIDI_ACTIONS.find((a) => a.id === b.action)?.label || b.action;
+            return (
+              <span
+                key={`${b.action}-${b.kind}-${b.channel}-${b.data1}`}
+                style={{
+                  padding: "4px 8px",
+                  borderRadius: "6px",
+                  border: "1px solid rgba(148,163,184,0.35)",
+                  fontFamily: "'JetBrains Mono', monospace",
+                  fontSize: "11px",
+                }}
+              >
+                {label} → {b.kind.toUpperCase()} CH{b.channel + 1} #{b.data1}
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+};
+3. Cómo Integrarlo en tu Cabina (MenahemProDjUltimate.tsx o MenahemProDjFinal.tsx)
+Amplía el manejador onAction dentro de tu UniversalMixerMapper para aplicar también los nuevos controles mapeados (EQ Low/Mid/High, Filtro, Loop y Load):
+
+TypeScript
+// Dentro de onAction: (action, norm, delta) => { ... }
+if (action === "eq_low_A" || action === "eq_mid_A" || action === "eq_high_A" ||
+    action === "eq_low_B" || action === "eq_mid_B" || action === "eq_high_B") {
+  const deckKey: DeckId = action.endsWith("_A") ? "A" : "B";
+  const bandKey = action.startsWith("eq_low") ? "low" : action.startsWith("eq_mid") ? "mid" : "high";
+  // Convierte 0..1 del control MIDI a rango -18 dB .. +6 dB
+  const dbVal = Number(((norm * 24) - 18).toFixed(1));
+  setDecks((p) => {
+    const nextEq = { ...p[deckKey].eqValues, [bandKey]: dbVal };
+    mixerRef.current?.setKnobDb(deckKey, nextEq);
+    return { ...p, [deckKey]: { ...p[deckKey], eqValues: nextEq } };
+  });
+} else if (action === "filter_A" || action === "filter_B") {
+  const deckKey: DeckId = action === "filter_A" ? "A" : "B";
+  // Mapea 0..1 a frecuencia de corte (220 Hz a 18000 Hz)
+  const cutoffHz = Math.round(220 * Math.pow(18000 / 220, norm));
+  const node = eng.decks[deckKey].highEq;
+  if (node && "frequency" in node) {
+    node.frequency.setTargetAtTime(cutoffHz, eng.ctx.currentTime, 0.015);
+  }
+} else if (action === "loop_A" && norm > 0.5) {
+  const src = sourcesRef.current.A;
+  if (src) src.loop = !src.loop;
+} else if (action === "loop_B" && norm > 0.5) {
+  const src = sourcesRef.current.B;
+  if (src) src.loop = !src.loop;
+} else if (action === "load_A" && norm > 0.5) {
+  setLibrary((lib) => {
+    const item = lib[selectedIndex % Math.max(1, lib.length)];
+    if (item) loadTrackToDeck("A", item);
+    return lib;
+  });
+} else if (action === "load_B" && norm > 0.5) {
+  setLibrary((lib) => {
+    const item = lib[selectedIndex % Math.max(1, lib.length)];
+    if (item) loadTrackToDeck("B", item);
+    return lib;
+  });
+}
+Renderiza <MidiMapperPanel/> pasando mapper={mapperRef.current}:
+
+TypeScript
+<MidiMapperPanel
+  mapper={mapperRef.current}
+  onProfileChange={(summary) => setStatusBanner(summary)}
+/>
+Con esto, cualquier DJ puede mapear su controladora o mezcladora en segundos, descargar el .json de su equipo (por ejemplo para Pioneer DJ, Denon DJ o Rane) y cargarlo en cualquier otra instancia de Menahem Pro DJ Programs sin volver a configurar nada.

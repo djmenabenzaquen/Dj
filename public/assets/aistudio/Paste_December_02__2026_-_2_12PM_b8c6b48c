@@ -1,0 +1,1091 @@
+Aquí tienes el cierre final definitivo y espectacular de Menahem Pro Dj Programs: un centro de control de cabina unificado (MenahemProDjUltimate.tsx) que integra en una sola pieza la firma elegante con tu logotipo acuarela DJ Menahem Benzaquen, el mapeo universal para todas las mezcladoras/controladoras (Pioneer DJ / AlphaTheta, Allen & Heath, Denon DJ, Rane, Reloop, Numark, Ecler, Behringer, Technics, Traktor / Native Instruments, Formula Sound, MasterSounds, Condesa), 2 o 4 Decks, EQ de 5 perillas (Stems 5-Knob), carga de carpetas completas, bocinas por RCA → Auxiliar / puro Auxiliar / Bluetooth, audífonos por Auxiliar / Bluetooth, DJ Monkey AI local, controles táctiles para Android e iOS y el registro inferior rojo de Ingresos.
+
+1. Componente Final Definitivo (MenahemProDjUltimate.tsx)
+TypeScript
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { MenahemAudioEngine, DeckId } from "./djAudioEngine";
+import { NumarkDJ2GO2TouchDriver, DeckKey } from "./dj2go2TouchDriver";
+import { MultiModeMixerController, EqSystemMode, EQ_MODE_KNOBS } from "./multiModeMixerDsp";
+import { MasterSessionRecorder } from "./masterSessionRecorder";
+import { SecondScreenBroadcaster } from "./boothProAddons";
+import { buildUltra4kWaveformCache, Ultra4kWaveCache } from "./ultra4kRenderEngine";
+import { CabinThemeMode, resolveStrictThemeTokens, suggestNextTrackLocal } from "./localMonkeyAndTheme";
+import { decodeMusicFolderBatch, extractAudioFilesFromFileList, FolderTrackEntry } from "./musicFolderLoader";
+import { ExtendedBoothAudioRouter, SpeakerRouteMode, HeadphoneRouteMode } from "./audioRoutingExtended";
+import { useBoothHotkeys } from "./useBoothHotkeys";
+import { bindMobileAudioLifecycle } from "./mobileBoothAdapter";
+import { MobileTouchDeckBar } from "./MobileTouchDeckBar";
+import { ElegantBoothSignature } from "./ElegantBoothSignature";
+import {
+  SUPPORTED_MIXER_BRANDS,
+  SupportedMixerBrand,
+  UniversalMixerMapper,
+  DjActionId,
+} from "./universalMixerMapper";
+import {
+  saveCabinSnapshot,
+  loadCabinSnapshot,
+  clearCabinSnapshot,
+  recordIngresoEntry,
+  getIngresosList,
+  AccessLogEntry,
+} from "./offlineResilienceAndLogs";
+
+interface DeckUnitState {
+  title: string;
+  bpm: number;
+  pitchPercent: number;
+  volume: number;
+  isPlaying: boolean;
+  cueActive: boolean;
+  pflActive: boolean;
+  synced: boolean;
+  durationSec: number;
+  offsetSec: number;
+  startedAtCtxSec: number;
+  peaks: number[];
+  eqValues: Record<string, number>;
+}
+
+const BASE_PEAKS = Array.from(
+  { length: 240 },
+  (_, i) => 0.25 + 0.65 * Math.abs(Math.sin(i * 0.17) * Math.cos(i * 0.05))
+);
+
+const makeDeck = (title: string, bpm: number, pflActive: boolean): DeckUnitState => ({
+  title,
+  bpm,
+  pitchPercent: 0,
+  volume: 0.85,
+  isPlaying: false,
+  cueActive: false,
+  pflActive,
+  synced: false,
+  durationSec: 180,
+  offsetSec: 0,
+  startedAtCtxSec: 0,
+  peaks: BASE_PEAKS,
+  eqValues: {
+    high: 0,
+    mid: 0,
+    low: 0,
+    vocal: 0,
+    inst: 0,
+    instru: 0,
+    beat: 0,
+    bass: 0,
+    kick: 0,
+    hihat: 0,
+    melvox: 0,
+  },
+});
+
+export const MenahemProDjUltimate: React.FC = () => {
+  const APP_NAME = "Menahem Pro Dj Programs";
+
+  const [showSplash, setShowSplash] = useState<boolean>(true);
+  const [themeMode, setThemeMode] = useState<CabinThemeMode>("dark");
+  const [fourDecks, setFourDecks] = useState<boolean>(false);
+  const [leftLayer, setLeftLayer] = useState<"A" | "C">("A");
+  const [rightLayer, setRightLayer] = useState<"B" | "D">("B");
+  const [eqMode, setEqMode] = useState<EqSystemMode>("stems5");
+  const [crossfader, setCrossfader] = useState<number>(0.5);
+  const [masterMute, setMasterMute] = useState<boolean>(false);
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [speakerMode, setSpeakerMode] = useState<SpeakerRouteMode>("pure_aux_35mm");
+  const [headphoneMode, setHeadphoneMode] = useState<HeadphoneRouteMode>("aux_wired");
+  const [selectedBrand, setSelectedBrand] = useState<SupportedMixerBrand>("Numark");
+  const [learningAction, setLearningAction] = useState<DjActionId | null>(null);
+  const [customFolderPath, setCustomFolderPath] = useState<string>("");
+  const [statusBanner, setStatusBanner] = useState<string>(
+    "Cabina lista · Numark DJ2GO2 Touch + Mapeo Universal 13 Marcas"
+  );
+  const [monkeyText, setMonkeyText] = useState<string>(
+    "DJ Monkey AI (100% Local · 0 Créditos): Asistente de cabina activo."
+  );
+  const [library, setLibrary] = useState<FolderTrackEntry[]>([]);
+  const [selectedIndex, setSelectedIndex] = useState<number>(0);
+  const [ingresos, setIngresos] = useState<AccessLogEntry[]>(() => getIngresosList());
+  const [snapshot, setSnapshot] = useState(() => loadCabinSnapshot());
+
+  const [decks, setDecks] = useState<Record<DeckId, DeckUnitState>>({
+    A: makeDeck("Deck A · Pista Principal", 124, true),
+    B: makeDeck("Deck B · Mezcla", 126, false),
+    C: makeDeck("Deck C · Capa / Loop", 124, false),
+    D: makeDeck("Deck D · Extra / FX", 126, false),
+  });
+
+  const engineRef = useRef<MenahemAudioEngine | null>(null);
+  const mixerRef = useRef<MultiModeMixerController | null>(null);
+  const recorderRef = useRef<MasterSessionRecorder | null>(null);
+  const secondScreenRef = useRef<SecondScreenBroadcaster | null>(null);
+  const routerRef = useRef<ExtendedBoothAudioRouter | null>(null);
+  const driverRef = useRef<NumarkDJ2GO2TouchDriver | null>(null);
+  const mapperRef = useRef<UniversalMixerMapper | null>(null);
+
+  const sourcesRef = useRef<Partial<Record<DeckId, AudioBufferSourceNode>>>({});
+  const buffersRef = useRef<Partial<Record<DeckId, AudioBuffer>>>({});
+  const platterRefs = useRef<Partial<Record<DeckId, HTMLDivElement | null>>>({});
+  const waveCanvasRefs = useRef<Partial<Record<DeckId, HTMLCanvasElement | null>>>({});
+  const waveCacheRefs = useRef<Partial<Record<DeckId, Ultra4kWaveCache>>>({});
+  const anglesRef = useRef<Record<DeckId, number>>({ A: 0, B: 0, C: 0, D: 0 });
+  const decksRef = useRef(decks);
+  const layersRef = useRef({ left: leftLayer, right: rightLayer });
+
+  const tokens = useMemo(() => resolveStrictThemeTokens(themeMode), [themeMode]);
+
+  useEffect(() => {
+    decksRef.current = decks;
+  }, [decks]);
+
+  useEffect(() => {
+    layersRef.current = { left: leftLayer, right: rightLayer };
+  }, [leftLayer, rightLayer]);
+
+  useEffect(() => {
+    setIngresos(recordIngresoEntry("djmenabenzaquen@gmail.com", "Menahem Admin"));
+  }, []);
+
+  useEffect(() => {
+    (["A", "B", "C", "D"] as DeckId[]).forEach((id) => {
+      const canvas = waveCanvasRefs.current[id];
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const accent = id === "A" || id === "C" ? "#10b981" : "#3b82f6";
+      waveCacheRefs.current[id] = buildUltra4kWaveformCache(
+        decks[id].peaks,
+        Math.max(320, rect.width),
+        110,
+        themeMode,
+        accent
+      );
+    });
+  }, [decks, themeMode, fourDecks]);
+
+  useEffect(() => {
+    let rafId = 0;
+    let last = performance.now();
+
+    const loop = (now: number) => {
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+      const eng = engineRef.current;
+
+      (["A", "B", "C", "D"] as DeckId[]).forEach((id) => {
+        const d = decksRef.current[id];
+        const rate = 1 + d.pitchPercent / 100;
+        let pos = d.offsetSec;
+
+        if (d.isPlaying && eng) {
+          pos =
+            (d.offsetSec + (eng.ctx.currentTime - d.startedAtCtxSec) * rate) %
+            Math.max(1, d.durationSec);
+          anglesRef.current[id] =
+            (anglesRef.current[id] + ((d.bpm * rate) / 60) * 120 * dt) % 360;
+        }
+
+        const platter = platterRefs.current[id];
+        if (platter) {
+          platter.style.transform = `translate3d(0,0,0) rotate(${anglesRef.current[id].toFixed(2)}deg)`;
+        }
+
+        const canvas = waveCanvasRefs.current[id];
+        const cache = waveCacheRefs.current[id];
+        if (canvas && cache) {
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            if (canvas.width !== cache.widthPx || canvas.height !== cache.heightPx) {
+              canvas.width = cache.widthPx;
+              canvas.height = cache.heightPx;
+            }
+            ctx.drawImage(cache.offscreen, 0, 0);
+            const dpr = cache.widthPx / Math.max(1, canvas.getBoundingClientRect().width || 320);
+            const playX =
+              Math.min(1, Math.max(0, pos / Math.max(1, d.durationSec))) * canvas.width;
+            ctx.fillStyle = themeMode === "light" ? "#000000" : "#ffffff";
+            ctx.fillRect(playX - 1.5 * dpr, 0, 3 * dpr, canvas.height);
+
+            const beats = Math.floor((pos * d.bpm) / 60);
+            const beatInBar = (beats % 4) + 1;
+            const barInPhrase = (Math.floor(beats / 4) % 4) + 1;
+            ctx.font = `700 ${Math.round(11 * dpr)}px 'JetBrains Mono', monospace`;
+            ctx.fillText(
+              `DECK ${id} · 16-BEAT [${barInPhrase}/4] · BEAT ${beatInBar}/4`,
+              10 * dpr,
+              17 * dpr
+            );
+          }
+        }
+      });
+
+      const lDeck = decksRef.current[layersRef.current.left];
+      const rDeck = decksRef.current[layersRef.current.right];
+      driverRef.current?.syncLeds("A", {
+        playing: lDeck.isPlaying,
+        cueActive: lDeck.cueActive,
+        synced: lDeck.synced,
+        pflActive: lDeck.pflActive,
+      });
+      driverRef.current?.syncLeds("B", {
+        playing: rDeck.isPlaying,
+        cueActive: rDeck.cueActive,
+        synced: rDeck.synced,
+        pflActive: rDeck.pflActive,
+      });
+
+      rafId = requestAnimationFrame(loop);
+    };
+
+    rafId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafId);
+  }, [themeMode]);
+
+  const stopSource = (id: DeckId) => {
+    const src = sourcesRef.current[id];
+    if (src) {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignorar si ya detuvo
+      }
+      delete sourcesRef.current[id];
+    }
+  };
+
+  const playDeck = async (id: DeckId, startOffset?: number) => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    await eng.resume();
+
+    const d = decksRef.current[id];
+    const buf = buffersRef.current[id];
+    const offset = startOffset ?? d.offsetSec;
+    const rate = 1 + d.pitchPercent / 100;
+
+    stopSource(id);
+    if (buf) {
+      const src = eng.ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      src.playbackRate.value = rate;
+      src.connect(eng.decks[id].lowEq);
+      src.start(0, offset % Math.max(0.1, buf.duration));
+      sourcesRef.current[id] = src;
+    }
+
+    eng.smoothResume(id, d.volume, 0.25);
+    setDecks((p) => ({
+      ...p,
+      [id]: { ...p[id], isPlaying: true, offsetSec: offset, startedAtCtxSec: eng.ctx.currentTime },
+    }));
+  };
+
+  const pauseDeck = (id: DeckId) => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    const d = decksRef.current[id];
+    const rate = 1 + d.pitchPercent / 100;
+    const elapsed = (eng.ctx.currentTime - d.startedAtCtxSec) * rate;
+    const nextOffset = (d.offsetSec + elapsed) % Math.max(1, d.durationSec);
+
+    eng.smoothPause(id, () => {
+      stopSource(id);
+      setDecks((p) => ({ ...p, [id]: { ...p[id], isPlaying: false, offsetSec: nextOffset } }));
+    });
+  };
+
+  const togglePfl = (id: DeckId) => {
+    setDecks((p) => {
+      const next = !p[id].pflActive;
+      engineRef.current?.toggleDeckCue(id, next);
+      return { ...p, [id]: { ...p[id], pflActive: next, cueActive: next } };
+    });
+  };
+
+  const applyCrossfaderValue = (val: number) => {
+    setCrossfader(val);
+    const eng = engineRef.current;
+    if (!eng) return;
+    const gL = Math.cos(val * Math.PI * 0.5);
+    const gR = Math.sin(val * Math.PI * 0.5);
+    (["A", "C"] as DeckId[]).forEach((id) =>
+      eng.decks[id].gainNode.gain.setTargetAtTime(
+        gL * decksRef.current[id].volume,
+        eng.ctx.currentTime,
+        0.015
+      )
+    );
+    (["B", "D"] as DeckId[]).forEach((id) =>
+      eng.decks[id].gainNode.gain.setTargetAtTime(
+        gR * decksRef.current[id].volume,
+        eng.ctx.currentTime,
+        0.015
+      )
+    );
+  };
+
+  const loadTrackToDeck = (id: DeckId, item: FolderTrackEntry) => {
+    stopSource(id);
+    buffersRef.current[id] = item.buffer;
+    setDecks((p) => ({
+      ...p,
+      [id]: {
+        ...p[id],
+        title: item.title,
+        bpm: item.bpm,
+        durationSec: item.durationSec,
+        offsetSec: 0,
+        isPlaying: false,
+        peaks: item.peaks,
+      },
+    }));
+    saveCabinSnapshot({
+      savedAt: new Date().toLocaleTimeString("es-MX"),
+      deckATitle: id === "A" ? item.title : decksRef.current.A.title,
+      deckABpm: id === "A" ? item.bpm : decksRef.current.A.bpm,
+      deckBTitle: id === "B" ? item.title : decksRef.current.B.title,
+      deckBBpm: id === "B" ? item.bpm : decksRef.current.B.bpm,
+      crossfader,
+      fourDecksMode: fourDecks,
+    });
+  };
+
+  useEffect(() => {
+    const eng = new MenahemAudioEngine("low_latency");
+    engineRef.current = eng;
+    mixerRef.current = new MultiModeMixerController(eng);
+    recorderRef.current = new MasterSessionRecorder(eng);
+    secondScreenRef.current = new SecondScreenBroadcaster();
+    routerRef.current = new ExtendedBoothAudioRouter(eng);
+
+    const cleanupMobile = bindMobileAudioLifecycle(eng);
+
+    void routerRef.current.applyBoothRouting({ speakerMode, headphoneMode }).then((res) => {
+      setStatusBanner(`${res.speakerSummary} · Audífonos: ${res.headphoneSummary}`);
+    });
+
+    const mapper = new UniversalMixerMapper({
+      onLearnCaptured: (action, binding) => {
+        setLearningAction(null);
+        setStatusBanner(
+          `Asignado ${action} -> ${binding.kind.toUpperCase()} ch ${binding.channel + 1} #${binding.data1}`
+        );
+      },
+      onAction: (action, norm) => {
+        if (action === "deckA_play" && norm > 0.5) {
+          if (decksRef.current.A.isPlaying) pauseDeck("A");
+          else void playDeck("A");
+        } else if (action === "deckB_play" && norm > 0.5) {
+          if (decksRef.current.B.isPlaying) pauseDeck("B");
+          else void playDeck("B");
+        } else if (action === "deckA_pfl" && norm > 0.5) {
+          togglePfl("A");
+        } else if (action === "deckB_pfl" && norm > 0.5) {
+          togglePfl("B");
+        } else if (action === "deckA_volume") {
+          eng.decks.A.gainNode.gain.setTargetAtTime(norm, eng.ctx.currentTime, 0.015);
+          setDecks((p) => ({ ...p, A: { ...p.A, volume: norm } }));
+        } else if (action === "deckB_volume") {
+          eng.decks.B.gainNode.gain.setTargetAtTime(norm, eng.ctx.currentTime, 0.015);
+          setDecks((p) => ({ ...p, B: { ...p.B, volume: norm } }));
+        } else if (action === "crossfader") {
+          applyCrossfaderValue(norm);
+        } else if (action === "master_gain") {
+          eng.masterGain.gain.setTargetAtTime(norm, eng.ctx.currentTime, 0.015);
+        } else if (action === "cue_gain") {
+          eng.cueGain.gain.setTargetAtTime(norm, eng.ctx.currentTime, 0.015);
+        }
+      },
+    });
+    mapperRef.current = mapper;
+    mapper.ensureProfileForBrand(selectedBrand);
+    void mapper.init();
+
+    const targetForSide = (side: DeckKey): DeckId =>
+      side === "A" ? layersRef.current.left : layersRef.current.right;
+
+    const driver = new NumarkDJ2GO2TouchDriver({
+      onPlayToggle: (side) => {
+        const id = targetForSide(side);
+        if (decksRef.current[id].isPlaying) pauseDeck(id);
+        else void playDeck(id);
+      },
+      onCue: (side, pressed) => {
+        const id = targetForSide(side);
+        eng.toggleDeckCue(id, pressed);
+        setDecks((p) => ({
+          ...p,
+          [id]: { ...p[id], cueActive: pressed, pflActive: pressed || p[id].pflActive },
+        }));
+      },
+      onSync: (side) => {
+        const id = targetForSide(side);
+        const other: DeckId = side === "A" ? layersRef.current.right : layersRef.current.left;
+        setDecks((p) => ({
+          ...p,
+          [id]: { ...p[id], bpm: decksRef.current[other].bpm, synced: true },
+        }));
+      },
+      onPflToggle: (side) => togglePfl(targetForSide(side)),
+      onJogTouch: () => {},
+      onJogTurn: (side, delta, scratching) => {
+        const id = targetForSide(side);
+        if (scratching) {
+          anglesRef.current[id] = (anglesRef.current[id] + delta * 7) % 360;
+        } else {
+          setDecks((p) => {
+            const nextPitch = Math.max(
+              -8,
+              Math.min(8, Number((p[id].pitchPercent + delta * 0.12).toFixed(2)))
+            );
+            const src = sourcesRef.current[id];
+            if (src) src.playbackRate.value = 1 + nextPitch / 100;
+            return { ...p, [id]: { ...p[id], pitchPercent: nextPitch } };
+          });
+        }
+      },
+      onChannelVolume: (side, val) => {
+        const id = targetForSide(side);
+        eng.decks[id].gainNode.gain.setTargetAtTime(val, eng.ctx.currentTime, 0.015);
+        setDecks((p) => ({ ...p, [id]: { ...p[id], volume: val } }));
+      },
+      onPitchChange: (side, norm) => {
+        const id = targetForSide(side);
+        const nextPitch = Number((norm * 8).toFixed(2));
+        const src = sourcesRef.current[id];
+        if (src) src.playbackRate.value = 1 + nextPitch / 100;
+        setDecks((p) => ({ ...p, [id]: { ...p[id], pitchPercent: nextPitch } }));
+      },
+      onCrossfader: (val) => applyCrossfaderValue(val),
+      onMasterGain: (val) => eng.masterGain.gain.setTargetAtTime(val, eng.ctx.currentTime, 0.015),
+      onCueGain: (val) => eng.cueGain.gain.setTargetAtTime(val, eng.ctx.currentTime, 0.015),
+      onPadPress: (side, idx) => eng.speakInHeadphones(`Pad ${idx + 1} Deck ${targetForSide(side)}`),
+      onBrowseStep: (dir) => setSelectedIndex((prev) => Math.max(0, prev + dir)),
+      onLoadSelectedTrack: (side) => {
+        const id = targetForSide(side);
+        setLibrary((lib) => {
+          const item = lib[selectedIndex % Math.max(1, lib.length)];
+          if (item) loadTrackToDeck(id, item);
+          return lib;
+        });
+      },
+      onConnectionChange: (connected, name) => {
+        setStatusBanner(
+          connected ? `Hardware activo: ${name}` : "Mapeo Universal listo · Numark DJ2GO2 Touch"
+        );
+      },
+    });
+
+    driverRef.current = driver;
+    void driver.init();
+
+    return () => {
+      cleanupMobile();
+    };
+  }, []);
+
+  useBoothHotkeys({
+    onTogglePlay: (d) => (decksRef.current[d].isPlaying ? pauseDeck(d) : void playDeck(d)),
+    onTogglePfl: togglePfl,
+    onTriggerEmergencyBackup: () => {
+      setMonkeyText("Respaldo de cabina activado (Safety Lock).");
+      engineRef.current?.speakInHeadphones("Respaldo de cabina activado.");
+    },
+    onToggleTheme: () => setThemeMode((m) => (m === "dark" ? "light" : "dark")),
+    onOpenSecondScreen: () => {
+      secondScreenRef.current?.openProjectorWindow(() => {});
+    },
+  });
+
+  const handleFolderPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    const eng = engineRef.current;
+    if (!files || files.length === 0 || !eng) return;
+    await eng.resume();
+
+    const audioFiles = extractAudioFilesFromFileList(files);
+    if (audioFiles.length === 0) return;
+
+    const decoded = await decodeMusicFolderBatch(eng.ctx, audioFiles, {
+      concurrency: 3,
+      bars: 240,
+    });
+    setLibrary((prev) => [...decoded, ...prev]);
+    if (decoded[0]) loadTrackToDeck("A", decoded[0]);
+    if (decoded[1]) loadTrackToDeck("B", decoded[1]);
+    e.target.value = "";
+  };
+
+  const handlePickCustomDesktopFolder = async () => {
+    const desktopApi = (
+      window as unknown as { menahemDesktop?: { selectCustomFolder?: () => Promise<string | null> } }
+    ).menahemDesktop;
+    if (desktopApi?.selectCustomFolder) {
+      const folder = await desktopApi.selectCustomFolder();
+      if (folder) {
+        setCustomFolderPath(folder);
+        setStatusBanner(`Ruta personalizada activa: ${folder}`);
+      }
+    }
+  };
+
+  const visibleDecks: DeckId[] = fourDecks ? ["A", "B", "C", "D"] : ["A", "B"];
+  const knobs = EQ_MODE_KNOBS[eqMode];
+
+  return (
+    <div
+      style={{
+        backgroundColor: tokens.bgCanvas,
+        color: tokens.textPrimary,
+        minHeight: "100vh",
+        padding: "14px",
+        fontFamily: "'Plus Jakarta Sans', system-ui, sans-serif",
+      }}
+    >
+      {showSplash && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 60,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: "20px",
+            backgroundColor: "rgba(5, 7, 12, 0.78)",
+            backdropFilter: "blur(8px)",
+          }}
+        >
+          <ElegantBoothSignature
+            showEnterButton
+            onEnterBooth={() => {
+              setShowSplash(false);
+              void engineRef.current?.resume();
+            }}
+          />
+        </div>
+      )}
+
+      {snapshot && (
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            padding: "8px 12px",
+            marginBottom: "10px",
+            borderRadius: "10px",
+            border: `1px solid ${tokens.borderColor}`,
+            backgroundColor: tokens.bgPanel,
+            fontSize: "12px",
+          }}
+        >
+          <span>
+            Sesión previa ({snapshot.savedAt}): {snapshot.deckATitle} / {snapshot.deckBTitle}
+          </span>
+          <div style={{ display: "flex", gap: "6px" }}>
+            <button
+              type="button"
+              onClick={() => {
+                setFourDecks(snapshot.fourDecksMode);
+                applyCrossfaderValue(snapshot.crossfader);
+                clearCabinSnapshot();
+                setSnapshot(null);
+              }}
+            >
+              Restaurar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                clearCabinSnapshot();
+                setSnapshot(null);
+              }}
+            >
+              Descartar
+            </button>
+          </div>
+        </div>
+      )}
+
+      <header
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "10px",
+          alignItems: "center",
+          justifyContent: "space-between",
+          backgroundColor: tokens.bgSurface,
+          border: `1px solid ${tokens.borderColor}`,
+          borderRadius: "14px",
+          padding: "12px 16px",
+          marginBottom: "12px",
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <img
+            src="/icons/icon-192.png"
+            alt={APP_NAME}
+            style={{
+              width: "38px",
+              height: "38px",
+              borderRadius: "10px",
+              objectFit: "contain",
+              backgroundColor: "#fffdf7",
+              padding: "2px",
+            }}
+          />
+          <div>
+            <strong style={{ fontSize: "16px" }}>{APP_NAME}</strong>
+            <div style={{ fontSize: "11px", opacity: 0.85, fontFamily: "'JetBrains Mono', monospace" }}>
+              {statusBanner}
+              {customFolderPath ? ` · Carpeta: ${customFolderPath}` : ""}
+            </div>
+          </div>
+        </div>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
+          <label
+            style={{
+              padding: "8px 12px",
+              borderRadius: "8px",
+              backgroundColor: "#059669",
+              color: "#ffffff",
+              fontWeight: 600,
+              fontSize: "12px",
+              cursor: "pointer",
+            }}
+          >
+            Carpeta Música
+            <input
+              type="file"
+              multiple
+              {...({ webkitdirectory: "", directory: "" } as React.InputHTMLAttributes<HTMLInputElement>)}
+              hidden
+              onChange={handleFolderPick}
+            />
+          </label>
+
+          <button type="button" onClick={() => void handlePickCustomDesktopFolder()}>
+            Ruta Carpeta
+          </button>
+
+          <button type="button" onClick={() => setFourDecks((v) => !v)}>
+            {fourDecks ? "4 Decks" : "2 Decks"}
+          </button>
+
+          {fourDecks && (
+            <>
+              <button type="button" onClick={() => setLeftLayer((l) => (l === "A" ? "C" : "A"))}>
+                Izq: {leftLayer}
+              </button>
+              <button type="button" onClick={() => setRightLayer((r) => (r === "B" ? "D" : "B"))}>
+                Der: {rightLayer}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !masterMute;
+              setMasterMute(next);
+              engineRef.current?.setMasterMute(next);
+            }}
+          >
+            {masterMute ? "Master Mute (PFL ON)" : "Mute Master"}
+          </button>
+
+          <button
+            type="button"
+            onClick={async () => {
+              const rec = recorderRef.current;
+              if (!rec) return;
+              if (!isRecording) {
+                rec.start();
+                setIsRecording(true);
+              } else {
+                const file = await rec.stopAndSave("Menahem_Pro_Dj_Set");
+                setIsRecording(false);
+                if (file) setMonkeyText(`Grabación guardada: ${file}`);
+              }
+            }}
+          >
+            {isRecording ? "Guardar REC" : "Grabar"}
+          </button>
+
+          <button type="button" onClick={() => secondScreenRef.current?.openProjectorWindow(() => {})}>
+            2da Pantalla
+          </button>
+
+          <button type="button" onClick={() => setThemeMode((m) => (m === "dark" ? "light" : "dark"))}>
+            {themeMode === "dark" ? "Luz de Día" : "Luz Nocturna"}
+          </button>
+        </div>
+      </header>
+
+      {/* Barra de Marcas de Mezcladora + Audio + EQ */}
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "8px",
+          alignItems: "center",
+          marginBottom: "12px",
+          fontSize: "12px",
+        }}
+      >
+        <select
+          value={selectedBrand}
+          onChange={(e) => {
+            const brand = e.target.value as SupportedMixerBrand;
+            setSelectedBrand(brand);
+            mapperRef.current?.ensureProfileForBrand(brand);
+            setStatusBanner(`Marca activa: ${brand}`);
+          }}
+        >
+          {SUPPORTED_MIXER_BRANDS.map((b) => (
+            <option key={b} value={b}>
+              {b}
+            </option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          onClick={() => {
+            const nextAction: DjActionId = learningAction ? ("deckA_play" as DjActionId) : "crossfader";
+            if (learningAction) {
+              mapperRef.current?.cancelLearning();
+              setLearningAction(null);
+              setStatusBanner("Aprendizaje MIDI cancelado.");
+            } else {
+              setLearningAction(nextAction);
+              mapperRef.current?.startLearning(nextAction);
+              setStatusBanner(`Mueve el Crossfader en tu ${selectedBrand} para asignarlo...`);
+            }
+          }}
+        >
+          {learningAction ? "Cancelar MIDI Learn" : "Aprender Crossfader MIDI"}
+        </button>
+
+        <select
+          value={speakerMode}
+          onChange={(e) => {
+            const val = e.target.value as SpeakerRouteMode;
+            setSpeakerMode(val);
+            void routerRef.current?.applyBoothRouting({ speakerMode: val, headphoneMode }).then((r) => {
+              setStatusBanner(`${r.speakerSummary} · Audífonos: ${r.headphoneSummary}`);
+            });
+          }}
+        >
+          <option value="pure_aux_35mm">Bocinas: Puro Auxiliar (3.5 mm)</option>
+          <option value="dj2go2_main_out">Bocinas: RCA → Auxiliar</option>
+          <option value="bluetooth_speaker">Bocinas: Bluetooth</option>
+        </select>
+
+        <select
+          value={headphoneMode}
+          onChange={(e) => {
+            const val = e.target.value as HeadphoneRouteMode;
+            setHeadphoneMode(val);
+            void routerRef.current?.applyBoothRouting({ speakerMode, headphoneMode: val }).then((r) => {
+              setStatusBanner(`${r.speakerSummary} · Audífonos: ${r.headphoneSummary}`);
+            });
+          }}
+        >
+          <option value="aux_wired">Audífonos: Auxiliar (3.5 mm)</option>
+          <option value="bluetooth_headphones">Audífonos: Bluetooth</option>
+        </select>
+
+        {(["classic", "ezremix", "moderneq", "stems5"] as EqSystemMode[]).map((m) => (
+          <button
+            key={m}
+            type="button"
+            onClick={() => {
+              setEqMode(m);
+              mixerRef.current?.setEqMode(m);
+            }}
+            style={{
+              backgroundColor: eqMode === m ? "#10b981" : undefined,
+              color: eqMode === m ? "#ffffff" : undefined,
+            }}
+          >
+            {m.toUpperCase()}
+          </button>
+        ))}
+      </div>
+
+      {/* Decks */}
+      <section
+        style={{
+          display: "grid",
+          gridTemplateColumns: fourDecks
+            ? "repeat(auto-fit, minmax(270px, 1fr))"
+            : "repeat(auto-fit, minmax(350px, 1fr))",
+          gap: "12px",
+          marginBottom: "12px",
+        }}
+      >
+        {visibleDecks.map((id) => {
+          const d = decks[id];
+          return (
+            <div
+              key={id}
+              style={{
+                backgroundColor: tokens.bgSurface,
+                border: `1px solid ${tokens.borderColor}`,
+                borderRadius: "14px",
+                padding: "12px",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "6px" }}>
+                <strong>Deck {id}</strong>
+                <span style={{ fontFamily: "'JetBrains Mono', monospace", fontSize: "12px" }}>
+                  {(d.bpm * (1 + d.pitchPercent / 100)).toFixed(1)} BPM
+                </span>
+              </div>
+              <div
+                style={{
+                  fontSize: "12px",
+                  marginBottom: "8px",
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {d.title}
+              </div>
+
+              <canvas
+                ref={(el) => {
+                  waveCanvasRefs.current[id] = el;
+                }}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                  const sec = ratio * d.durationSec;
+                  if (d.isPlaying) void playDeck(id, sec);
+                  else setDecks((p) => ({ ...p, [id]: { ...p[id], offsetSec: sec } }));
+                }}
+                style={{
+                  width: "100%",
+                  height: "110px",
+                  borderRadius: "8px",
+                  display: "block",
+                  marginBottom: "10px",
+                  cursor: "pointer",
+                }}
+              />
+
+              <div style={{ display: "flex", alignItems: "center", gap: "12px", marginBottom: "10px" }}>
+                <div
+                  ref={(el) => {
+                    platterRefs.current[id] = el;
+                  }}
+                  style={{
+                    width: "76px",
+                    height: "76px",
+                    minWidth: "76px",
+                    borderRadius: "50%",
+                    border: `3px solid ${tokens.borderColor}`,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    fontWeight: 700,
+                    willChange: "transform",
+                    touchAction: "none",
+                    userSelect: "none",
+                  }}
+                >
+                  {id}
+                </div>
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: `repeat(${knobs.length}, 1fr)`,
+                    gap: "4px",
+                    flex: 1,
+                  }}
+                >
+                  {knobs.map((k) => (
+                    <label key={k.id} style={{ fontSize: "10px", textAlign: "center" }}>
+                      <div>{k.label}</div>
+                      <input
+                        type="range"
+                        min={k.minDb}
+                        max={k.maxDb}
+                        step={0.5}
+                        value={d.eqValues[k.id] ?? 0}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          setDecks((p) => {
+                            const nextEq = { ...p[id].eqValues, [k.id]: val };
+                            mixerRef.current?.setKnobDb(id, nextEq);
+                            return { ...p, [id]: { ...p[id], eqValues: nextEq } };
+                          });
+                        }}
+                        style={{ width: "100%", touchAction: "none" }}
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button type="button" onClick={() => (d.isPlaying ? pauseDeck(id) : void playDeck(id))}>
+                  {d.isPlaying ? "Pausa Suave" : "Play"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => togglePfl(id)}
+                  style={{
+                    backgroundColor: d.pflActive ? "#059669" : undefined,
+                    color: d.pflActive ? "#ffffff" : undefined,
+                  }}
+                >
+                  PFL Audífonos
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </section>
+
+      {/* Crossfader + DJ Monkey AI Local */}
+      <section
+        style={{
+          backgroundColor: tokens.bgSurface,
+          border: `1px solid ${tokens.borderColor}`,
+          borderRadius: "14px",
+          padding: "12px 16px",
+          marginBottom: "12px",
+          display: "flex",
+          flexWrap: "wrap",
+          gap: "12px",
+          alignItems: "center",
+          justifyContent: "space-between",
+        }}
+      >
+        <label style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <strong>Crossfader:</strong>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={crossfader}
+            onChange={(e) => applyCrossfaderValue(Number(e.target.value))}
+            style={{ touchAction: "none" }}
+          />
+          <span style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+            {Math.round(crossfader * 100)}%
+          </span>
+        </label>
+
+        <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+          <span style={{ fontSize: "12px" }}>{monkeyText}</span>
+          <button
+            type="button"
+            onClick={() => {
+              const next = suggestNextTrackLocal(
+                decks.A.bpm,
+                library.map((t) => ({
+                  id: t.id,
+                  title: t.title,
+                  bpm: t.bpm,
+                  camelotKey: "8A",
+                  source: "local",
+                })),
+                true
+              );
+              const msg = next
+                ? `Siguiente pista sugerida: ${next.title} (${next.bpm} BPM).`
+                : "Carga una carpeta de música para sugerir la siguiente mezcla.";
+              setMonkeyText(`DJ Monkey AI: ${msg}`);
+              engineRef.current?.speakInHeadphones(msg, 1);
+            }}
+            style={{
+              padding: "7px 14px",
+              borderRadius: "999px",
+              border: "1px solid #15803d",
+              backgroundColor: "#86efac",
+              color: "#000000",
+              fontWeight: 700,
+              cursor: "pointer",
+            }}
+          >
+            DJ Monkey AI
+          </button>
+        </div>
+      </section>
+
+      {/* Controles Táctiles Amplios para Android e iOS */}
+      <MobileTouchDeckBar
+        activeLeftDeck={leftLayer}
+        activeRightDeck={rightLayer}
+        leftPlaying={decks[leftLayer].isPlaying}
+        rightPlaying={decks[rightLayer].isPlaying}
+        leftPfl={decks[leftLayer].pflActive}
+        rightPfl={decks[rightLayer].pflActive}
+        crossfader={crossfader}
+        onTogglePlay={(id) => (decks[id].isPlaying ? pauseDeck(id) : void playDeck(id))}
+        onCuePulse={(id, pressed) => {
+          engineRef.current?.toggleDeckCue(id, pressed);
+          setDecks((p) => ({ ...p, [id]: { ...p[id], cueActive: pressed } }));
+        }}
+        onTogglePfl={togglePfl}
+        onSync={(id) => {
+          const other: DeckId = id === leftLayer ? rightLayer : leftLayer;
+          setDecks((p) => ({
+            ...p,
+            [id]: { ...p[id], bpm: p[other].bpm, synced: true },
+          }));
+        }}
+        onCrossfaderChange={(val) => applyCrossfaderValue(val)}
+      />
+
+      {/* Apartado Inferior Rojo: Ingresos */}
+      <footer
+        style={{
+          backgroundColor: "#7f1d1d",
+          color: "#ffffff",
+          borderRadius: "14px",
+          padding: "12px 16px",
+          marginTop: "12px",
+        }}
+      >
+        <strong style={{ display: "block", marginBottom: "6px" }}>INGRESOS · Registro de Sesión</strong>
+        <div
+          style={{
+            fontSize: "12px",
+            fontFamily: "'JetBrains Mono', monospace",
+            maxHeight: "100px",
+            overflowY: "auto",
+          }}
+        >
+          {ingresos.map((row) => (
+            <div key={row.id}>
+              {row.timestamp} · {row.username} ({row.email}) · {row.quotaLabel} ·{" "}
+              {row.mode.toUpperCase()}
+            </div>
+          ))}
+        </div>
+      </footer>
+    </div>
+  );
+};
+
+export default MenahemProDjUltimate;
+2. Resumen de Todo lo Integrado en Menahem Pro Dj Programs
+Identidad y Estética: Nombre oficial Menahem Pro Dj Programs, logotipo acuarela DJ Menahem Benzaquen (Logo DJ MBH Acuarela.jpeg) en instaladores, PWA, ventanas y pantalla de arranque elegante.
+
+Plataformas: Instalación desde Chrome, instalador nativo en Windows (.exe con ruta personalizada) y macOS (.dmg), y compatibilidad táctil/PWA/Capacitor en Android e iOS.
+
+Mezcladoras y Controladoras: Soporte nativo para Numark DJ2GO2 Touch y mapeo universal aprendible para Pioneer DJ (AlphaTheta), Allen & Heath, Denon DJ, Rane, Reloop, Numark, Ecler, Behringer, Technics, Traktor (Native Instruments), Formula Sound, MasterSounds y Condesa.
+
+Audio, Cabina y Velocidad: 2 o 4 Decks, EQ de 5 perillas (Stems 5-Knob), carga de carpetas completas por lotes, bocinas por RCA → Auxiliar, puro Auxiliar (3.5 mm) o Bluetooth, audífonos por Auxiliar o Bluetooth, grabador de sesión, DJ Monkey AI local y registro inferior rojo de Ingresos.
+
+¡Listo para salir a escena con Menahem Pro Dj Programs!

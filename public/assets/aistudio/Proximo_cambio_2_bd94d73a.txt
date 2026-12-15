@@ -1,0 +1,2312 @@
+- Aquí tienes cuatro módulos listos para copiar e integrar en **Menahem Pro DJ Programs**: **Grabador de Mixes con exportación de tracklist (.cue)**, **Sampler con modos One-Shot / Stutter / Loop**, **Automix Inteligente** y **Ask The DJ (peticiones del público con enlace/QR)**.
+
+---
+
+### 1. Grabador de Mixes + Exportador de Tracklist `.cue` (`src/audio/mixRecorder.ts`)
+
+Graba directamente la salida del bus Master (`AudioNode`) en `.webm` o `.ogg` y registra automáticamente el minuto exacto de cada canción para exportar un archivo `.cue`.
+
+```ts
+export interface RecordedTrackMark {
+  title: string;
+  artist?: string;
+  offsetSec: number;
+}
+
+export class DjMixRecorder {
+  private ctx: AudioContext;
+  private dest: MediaStreamAudioDestinationNode;
+  private recorder: MediaRecorder | null = null;
+  private chunks: Blob[] = [];
+  private startedAtMs = 0;
+  private trackMarks: RecordedTrackMark[] = [];
+
+  constructor(ctx: AudioContext, masterBusNode: AudioNode) {
+    this.ctx = ctx;
+    this.dest = this.ctx.createMediaStreamDestination();
+    masterBusNode.connect(this.dest);
+  }
+
+  isRecording(): boolean {
+    return this.recorder?.state === 'recording';
+  }
+
+  start(initialTrack?: { title: string; artist?: string }): void {
+    if (this.isRecording()) return;
+
+    this.chunks = [];
+    this.trackMarks = [];
+    this.startedAtMs = Date.now();
+
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/webm')
+      ? 'audio/webm'
+      : '';
+
+    this.recorder = mimeType
+      ? new MediaRecorder(this.dest.stream, { mimeType })
+      : new MediaRecorder(this.dest.stream);
+
+    this.recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        this.chunks.push(ev.data);
+      }
+    };
+
+    this.recorder.start(1000);
+
+    if (initialTrack) {
+      this.markTrack(initialTrack.title, initialTrack.artist);
+    }
+  }
+
+  markTrack(title: string, artist?: string): void {
+    if (!this.isRecording()) return;
+    const offsetSec = Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000));
+    this.trackMarks.push({ title, artist, offsetSec });
+  }
+
+  async stopAndDownload(mixName = 'Menahem-Pro-DJ-Mix'): Promise<{
+    audioBlob: Blob;
+    cueContent: string;
+  } | null> {
+    if (!this.recorder || this.recorder.state === 'inactive') return null;
+
+    const blob = await new Promise<Blob>((resolve) => {
+      this.recorder!.onstop = () => {
+        resolve(new Blob(this.chunks, { type: this.recorder?.mimeType || 'audio/webm' }));
+      };
+      this.recorder!.stop();
+    });
+
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const safeName = `${mixName}-${dateStamp}`;
+
+    // Descarga del audio
+    const audioUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = audioUrl;
+    a.download = `${safeName}.webm`;
+    a.click();
+    URL.revokeObjectURL(audioUrl);
+
+    // Generación y descarga del archivo .cue
+    const cueContent = this.buildCueSheet(`${safeName}.webm`);
+    const cueBlob = new Blob([cueContent], { type: 'text/plain;charset=utf-8' });
+    const cueUrl = URL.createObjectURL(cueBlob);
+    const cueLink = document.createElement('a');
+    cueLink.href = cueUrl;
+    cueLink.download = `${safeName}.cue`;
+    cueLink.click();
+    URL.revokeObjectURL(cueUrl);
+
+    return { audioBlob: blob, cueContent };
+  }
+
+  private buildCueSheet(filename: string): string {
+    const lines = [
+      `TITLE "Menahem Pro DJ Programs Live Mix"`,
+      `FILE "${filename}" WAVE`,
+    ];
+
+    this.trackMarks.forEach((mark, idx) => {
+      const trackNum = String(idx + 1).padStart(2, '0');
+      const mins = String(Math.floor(mark.offsetSec / 60)).padStart(2, '0');
+      const secs = String(mark.offsetSec % 60).padStart(2, '0');
+      lines.push(`  TRACK ${trackNum} AUDIO`);
+      lines.push(`    TITLE "${mark.title.replace(/"/g, '')}"`);
+      if (mark.artist) {
+        lines.push(`    PERFORMER "${mark.artist.replace(/"/g, '')}"`);
+      }
+      lines.push(`    INDEX 01 ${mins}:${secs}:00`);
+    });
+
+    return lines.join('\n');
+  }
+}
+
+```
+
+---
+
+### 2. Motor de Sampler con Bancos (`One-Shot`, `Stutter` y `Loop`) (`src/audio/djSamplerEngine.ts`)
+
+Permite cargar cualquier archivo de audio en pads de colores, dispararlos sin latencia y elegir si se repiten en bucle o se reinician al golpear el pad.
+
+```ts
+export type SamplerTriggerMode = 'one-shot' | 'stutter' | 'loop';
+
+export interface SamplerSlot {
+  id: string;
+  label: string;
+  color: string;
+  mode: SamplerTriggerMode;
+  volume: number; // 0..1
+  buffer: AudioBuffer | null;
+}
+
+export class DjSamplerEngine {
+  private ctx: AudioContext;
+  private outputGain: GainNode;
+  private slots = new Map<string, SamplerSlot>();
+  private activeSources = new Map<string, AudioBufferSourceNode>();
+
+  constructor(ctx: AudioContext, destination: AudioNode) {
+    this.ctx = ctx;
+    this.outputGain = ctx.createGain();
+    this.outputGain.gain.value = 0.85;
+    this.outputGain.connect(destination);
+  }
+
+  setMasterVolume(vol: number): void {
+    this.outputGain.gain.value = Math.min(1, Math.max(0, vol));
+  }
+
+  async loadSampleFile(
+    slotId: string,
+    file: File,
+    meta?: { label?: string; color?: string; mode?: SamplerTriggerMode }
+  ): Promise<SamplerSlot> {
+    const arrayBuf = await file.arrayBuffer();
+    const buffer = await this.ctx.decodeAudioData(arrayBuf.slice(0));
+
+    const slot: SamplerSlot = {
+      id: slotId,
+      label: meta?.label || file.name.replace(/\.[^/.]+$/, ''),
+      color: meta?.color || '#10b981',
+      mode: meta?.mode || 'stutter',
+      volume: 1,
+      buffer,
+    };
+
+    this.slots.set(slotId, slot);
+    return slot;
+  }
+
+  trigger(slotId: string): void {
+    const slot = this.slots.get(slotId);
+    if (!slot || !slot.buffer) return;
+
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume();
+    }
+
+    const existing = this.activeSources.get(slotId);
+    if (existing) {
+      try {
+        existing.stop();
+        existing.disconnect();
+      } catch {
+        // Ignora si ya terminó
+      }
+      this.activeSources.delete(slotId);
+
+      // En modo loop, volver a pulsar detiene el sample
+      if (slot.mode === 'loop') return;
+    }
+
+    const source = this.ctx.createBufferSource();
+    source.buffer = slot.buffer;
+    source.loop = slot.mode === 'loop';
+
+    const slotGain = this.ctx.createGain();
+    slotGain.gain.value = slot.volume;
+
+    source.connect(slotGain);
+    slotGain.connect(this.outputGain);
+
+    source.onended = () => {
+      if (this.activeSources.get(slotId) === source) {
+        this.activeSources.delete(slotId);
+      }
+    };
+
+    this.activeSources.set(slotId, source);
+    source.start(0);
+  }
+
+  stopAll(): void {
+    this.activeSources.forEach((src) => {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // Ignora
+      }
+    });
+    this.activeSources.clear();
+  }
+}
+
+```
+
+---
+
+### 3. Automix Inteligente (`src/audio/automixController.ts`)
+
+Supervisa el tiempo restante del deck activo y, cuando llega al punto de mezcla (por ejemplo, últimos 8 segundos), dispara el siguiente deck y mueve el crossfader suavemente de `A → B` o `B → A`.
+
+```ts
+export interface AutomixHooks {
+  getActiveDeck: () => 'A' | 'B';
+  getRemainingSec: (deck: 'A' | 'B') => number;
+  loadNextTrackToDeck: (deck: 'A' | 'B') => Promise<boolean>;
+  playDeck: (deck: 'A' | 'B') => Promise<void>;
+  pauseDeck: (deck: 'A' | 'B') => void;
+  setCrossfader: (value: number) => void; // 0 = A, 1 = B
+  onActiveDeckSwitched?: (nextActive: 'A' | 'B') => void;
+}
+
+export class AutomixController {
+  private hooks: AutomixHooks;
+  private enabled = false;
+  private isTransitioning = false;
+  private pollTimer: number | null = null;
+  private fadeDurationSec = 8;
+
+  constructor(hooks: AutomixHooks, fadeDurationSec = 8) {
+    this.hooks = hooks;
+    this.fadeDurationSec = Math.max(2, fadeDurationSec);
+  }
+
+  start(): void {
+    if (this.enabled) return;
+    this.enabled = true;
+    this.pollTimer = window.setInterval(() => {
+      void this.tick();
+    }, 500);
+  }
+
+  stop(): void {
+    this.enabled = false;
+    this.isTransitioning = false;
+    if (this.pollTimer !== null) {
+      window.clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private async tick(): Promise<void> {
+    if (!this.enabled || this.isTransitioning) return;
+
+    const currentDeck = this.hooks.getActiveDeck();
+    const remaining = this.hooks.getRemainingSec(currentDeck);
+
+    if (remaining > 0 && remaining <= this.fadeDurationSec) {
+      await this.runCrossfade(currentDeck);
+    }
+  }
+
+  private async runCrossfade(fromDeck: 'A' | 'B'): Promise<void> {
+    this.isTransitioning = true;
+    const toDeck: 'A' | 'B' = fromDeck === 'A' ? 'B' : 'A';
+
+    const loaded = await this.hooks.loadNextTrackToDeck(toDeck);
+    if (!loaded) {
+      this.isTransitioning = false;
+      return;
+    }
+
+    await this.hooks.playDeck(toDeck);
+
+    const startXfader = fromDeck === 'A' ? 0 : 1;
+    const endXfader = fromDeck === 'A' ? 1 : 0;
+    const steps = 40;
+    const stepMs = (this.fadeDurationSec * 1000) / steps;
+
+    for (let i = 1; i <= steps; i++) {
+      if (!this.enabled) break;
+      const progress = i / steps;
+      const value = startXfader + (endXfader - startXfader) * progress;
+      this.hooks.setCrossfader(Number(value.toFixed(3)));
+      await new Promise((r) => window.setTimeout(r, stepMs));
+    }
+
+    if (this.enabled) {
+      this.hooks.pauseDeck(fromDeck);
+      this.hooks.onActiveDeckSwitched?.(toDeck);
+    }
+
+    this.isTransitioning = false;
+  }
+}
+
+```
+
+---
+
+### 4. Panel "Ask The DJ" (Peticiones en vivo del público) (`src/components/AskTheDjPanel.tsx`)
+
+Genera el enlace/QR de tu sesión para que los asistentes envíen peticiones y te permite aceptarlas, cargarlas a Deck A/B o descartarlas con un clic.
+
+```tsx
+import React, { useState } from 'react';
+
+export interface AudienceRequestItem {
+  id: string;
+  songQuery: string;
+  senderName: string;
+  message?: string;
+  createdAt: number;
+  status: 'pending' | 'accepted' | 'dismissed';
+}
+
+interface Props {
+  sessionCode: string;
+  requests: AudienceRequestItem[];
+  onLoadRequest?: (req: AudienceRequestItem, deck: 'A' | 'B') => void;
+  onDismissRequest?: (id: string) => void;
+  onSimulateIncoming?: (songQuery: string, senderName: string) => void;
+}
+
+export const AskTheDjPanel: React.FC<Props> = ({
+  sessionCode,
+  requests,
+  onLoadRequest,
+  onDismissRequest,
+  onSimulateIncoming,
+}) => {
+  const [testSong, setTestSong] = useState('');
+  const [testName, setTestName] = useState('');
+
+  const publicUrl = `${
+    typeof window !== 'undefined' ? window.location.origin : ''
+  }/ask/${encodeURIComponent(sessionCode)}`;
+
+  const pending = requests.filter((r) => r.status === 'pending');
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-neutral-950 p-3 text-white">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-xs font-bold uppercase tracking-wider text-fuchsia-300">
+            Ask The DJ · Peticiones en Vivo ({pending.length})
+          </h3>
+          <p className="text-[11px] text-neutral-400">
+            Comparte este enlace o QR para recibir canciones del público:
+          </p>
+        </div>
+        <code className="rounded border border-white/15 bg-neutral-900 px-2.5 py-1 text-[11px] text-cyan-300">
+          {publicUrl}
+        </code>
+      </div>
+
+      {/* Formulario rápido para probar peticiones localmente */}
+      {onSimulateIncoming && (
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          <input
+            type="text"
+            value={testSong}
+            onChange={(e) => setTestSong(e.target.value)}
+            placeholder="Canción solicitada..."
+            className="flex-1 rounded border border-white/15 bg-neutral-900 px-2.5 py-1 text-white"
+          />
+          <input
+            type="text"
+            value={testName}
+            onChange={(e) => setTestName(e.target.value)}
+            placeholder="Nombre"
+            className="w-28 rounded border border-white/15 bg-neutral-900 px-2.5 py-1 text-white"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              if (!testSong.trim()) return;
+              onSimulateIncoming(testSong.trim(), testName.trim() || 'Invitado');
+              setTestSong('');
+              setTestName('');
+            }}
+            className="rounded bg-fuchsia-500 px-3 py-1 font-semibold text-neutral-950 hover:bg-fuchsia-400"
+          >
+            Agregar
+          </button>
+        </div>
+      )}
+
+      {/* Lista de peticiones pendientes */}
+      <div className="max-h-48 space-y-1.5 overflow-y-auto">
+        {pending.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-white/10 py-4 text-center text-xs text-neutral-500">
+            Sin peticiones pendientes por ahora.
+          </div>
+        ) : (
+          pending.map((req) => (
+            <div
+              key={req.id}
+              className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-neutral-900/80 px-3 py-2 text-xs"
+            >
+              <div className="min-w-0">
+                <div className="truncate font-semibold text-white">
+                  {req.songQuery}
+                </div>
+                <div className="truncate text-[11px] text-neutral-400">
+                  De: {req.senderName}
+                  {req.message ? ` · "${req.message}"` : ''}
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onLoadRequest?.(req, 'A')}
+                  className="rounded bg-sky-500/20 px-2 py-1 font-bold text-sky-200 hover:bg-sky-500/35"
+                >
+                  Deck A
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onLoadRequest?.(req, 'B')}
+                  className="rounded bg-rose-500/20 px-2 py-1 font-bold text-rose-200 hover:bg-rose-500/35"
+                >
+                  Deck B
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDismissRequest?.(req.id)}
+                  className="rounded bg-white/10 px-2 py-1 text-neutral-300 hover:bg-white/20"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+};
+
+```
+
+Si quieres que en el siguiente turno escribamos el código de **Video Mix (HD/4K con transiciones)**, **Karaoke con Lista de Participantes** o **Modo Sandbox**, dime cuál prefieres primero.
+
+
+
+
+- Yo empezaría por Modo Sandbox porque resuelve una necesidad directa de mezcla en vivo en tu cabina (ensayar transiciones y puntos Cue en los audífonos sin alterar lo que escucha el público y regresar al vivo en un clic) y se integra limpio sobre el motor de audio de Menahem Pro DJ Programs; además, aprovecha conceptos de pre-escucha independiente (Output Monitor), modos de flujo sin pérdida de ritmo (Flux Mode) y captura instantánea de estado que también aparecen documentados en el manual de Traktor que compartiste.   
+traktor_pro_2_manual_spanish.pdf
+
+Aquí tienes el código completo del Modo Sandbox listo para integrar, junto con los bloques base de Video Mix (HD/4K con transiciones) y Karaoke con Lista de Participantes por si quieres avanzar con los tres.
+
+1. Modo Sandbox (src/audio/sandboxModeController.ts + src/components/SandboxModeBar.tsx)
+Clona el estado de ambos decks (pista, tiempo de reproducción, pitch/BPM, estado de Stems y crossfader) en un bus aislado ruteado únicamente a Cue / Audífonos (Output Monitor), silenciando el ensayo hacia el público mientras la pista al aire sigue corriendo con normalidad. Al pulsar Salir / Volver al Vivo, restaura el control directo de los decks.
+
+TypeScript
+export interface DeckSnapshot {
+  trackId: string;
+  trackTitle: string;
+  positionSec: number;
+  isPlaying: boolean;
+  bpm: number;
+  volume: number;
+}
+
+export interface BoothLiveSnapshot {
+  capturedAtMs: number;
+  deckA: DeckSnapshot;
+  deckB: DeckSnapshot;
+  crossfader: number;
+}
+
+export class SandboxModeController {
+  private active = false;
+  private savedSnapshot: BoothLiveSnapshot | null = null;
+  private sandboxAudioEl: HTMLAudioElement;
+  private ctx: AudioContext;
+  private sandboxCueGain: GainNode;
+
+  constructor(ctx: AudioContext, cueBusInput: AudioNode) {
+    this.ctx = ctx;
+    this.sandboxAudioEl = new Audio();
+    this.sandboxAudioEl.crossOrigin = 'anonymous';
+
+    const source = this.ctx.createMediaElementSource(this.sandboxAudioEl);
+    this.sandboxCueGain = this.ctx.createGain();
+    this.sandboxCueGain.gain.value = 1;
+
+    // Ruteado exclusivamente a audífonos (Cue), nunca al Master del público
+    source.connect(this.sandboxCueGain);
+    this.sandboxCueGain.connect(cueBusInput);
+  }
+
+  isActive(): boolean {
+    return this.active;
+  }
+
+  enterSandbox(snapshot: BoothLiveSnapshot, previewAudioUrl?: string, startSec = 0): void {
+    if (this.active) return;
+    this.savedSnapshot = JSON.parse(JSON.stringify(snapshot)) as BoothLiveSnapshot;
+    this.active = true;
+
+    if (previewAudioUrl) {
+      if (this.ctx.state === 'suspended') {
+        void this.ctx.resume();
+      }
+      this.sandboxAudioEl.src = previewAudioUrl;
+      this.sandboxAudioEl.currentTime = Math.max(0, startSec);
+      void this.sandboxAudioEl.play().catch(() => {});
+    }
+  }
+
+  seekSandbox(seconds: number): void {
+    if (!this.active) return;
+    this.sandboxAudioEl.currentTime = Math.max(0, seconds);
+  }
+
+  toggleSandboxPlay(): boolean {
+    if (!this.active) return false;
+    if (this.sandboxAudioEl.paused) {
+      void this.sandboxAudioEl.play().catch(() => {});
+      return true;
+    }
+    this.sandboxAudioEl.pause();
+    return false;
+  }
+
+  exitSandbox(): BoothLiveSnapshot | null {
+    if (!this.active) return null;
+    this.sandboxAudioEl.pause();
+    this.sandboxAudioEl.removeAttribute('src');
+    this.sandboxAudioEl.load();
+
+    const restored = this.savedSnapshot;
+    this.savedSnapshot = null;
+    this.active = false;
+    return restored;
+  }
+}
+TypeScript
+import React from 'react';
+
+interface Props {
+  isSandboxActive: boolean;
+  onToggleSandbox: () => void;
+  onNudgeSandboxSec?: (deltaSec: number) => void;
+}
+
+export const SandboxModeBar: React.FC<Props> = ({
+  isSandboxActive,
+  onToggleSandbox,
+  onNudgeSandboxSec,
+}) => {
+  return (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs transition ${
+        isSandboxActive
+          ? 'border-amber-400/60 bg-amber-950/35 text-amber-100'
+          : 'border-white/10 bg-neutral-900/80 text-neutral-300'
+      }`}
+    >
+      <div className="flex items-center gap-2">
+        <span
+          className={`h-2.5 w-2.5 rounded-full ${
+            isSandboxActive ? 'animate-pulse bg-amber-400' : 'bg-neutral-600'
+          }`}
+        />
+        <span className="font-bold uppercase tracking-wider">
+          {isSandboxActive
+            ? 'Modo Sandbox Activo · Ensayando solo en Audífonos (Público sin cambios)'
+            : 'Modo Sandbox · Prepara tu mezcla sin afectar el Master'}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        {isSandboxActive && onNudgeSandboxSec && (
+          <>
+            <button
+              type="button"
+              onClick={() => onNudgeSandboxSec(-4)}
+              className="rounded border border-amber-400/40 bg-black/40 px-2 py-1 font-mono text-[11px] hover:bg-black/60"
+            >
+              -4s Cue
+            </button>
+            <button
+              type="button"
+              onClick={() => onNudgeSandboxSec(4)}
+              className="rounded border border-amber-400/40 bg-black/40 px-2 py-1 font-mono text-[11px] hover:bg-black/60"
+            >
+              +4s Cue
+            </button>
+          </>
+        )}
+
+        <button
+          type="button"
+          onClick={onToggleSandbox}
+          className={`rounded-lg px-3 py-1.5 font-bold transition ${
+            isSandboxActive
+              ? 'bg-amber-400 text-neutral-950 hover:bg-amber-300'
+              : 'bg-white/10 text-white hover:bg-white/20'
+          }`}
+        >
+          {isSandboxActive ? 'Volver al Vivo' : 'Activar Sandbox'}
+        </button>
+      </div>
+    </div>
+  );
+};
+2. Video Mix HD/4K con Transiciones y Crossfader (src/components/VideoMixRack.tsx)
+Mezcla dos videos (Deck A y Deck B) en un <canvas> de salida configurable a 1080p Full HD o 2160p 4K, con transiciones (crossfade, wipe-horizontal, zoom-blend) y sincronización automática con el crossfader de audio.
+
+TypeScript
+import React, { useEffect, useRef, useState } from 'react';
+
+export type VideoTransitionType = 'crossfade' | 'wipe-horizontal' | 'zoom-blend';
+export type VideoOutputResolution = '1080p' | '4k';
+
+interface Props {
+  videoUrlA?: string;
+  videoUrlB?: string;
+  crossfader: number; // 0 = Deck A, 1 = Deck B
+  linkToAudioCrossfader?: boolean;
+  overlayTitle?: string;
+}
+
+export const VideoMixRack: React.FC<Props> = ({
+  videoUrlA,
+  videoUrlB,
+  crossfader,
+  linkToAudioCrossfader = true,
+  overlayTitle,
+}) => {
+  const [resolution, setResolution] = useState<VideoOutputResolution>('1080p');
+  const [transition, setTransition] = useState<VideoTransitionType>('crossfade');
+  const [manualVideoXfader, setManualVideoXfader] = useState<number>(0.5);
+  const [showTitler, setShowTitler] = useState<boolean>(true);
+
+  const videoARef = useRef<HTMLVideoElement | null>(null);
+  const videoBRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const effectiveMix = linkToAudioCrossfader ? crossfader : manualVideoXfader;
+
+  useEffect(() => {
+    let rafId = 0;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const renderFrame = () => {
+      const w = canvas.width;
+      const h = canvas.height;
+      ctx.fillStyle = '#05070d';
+      ctx.fillRect(0, 0, w, h);
+
+      const vA = videoARef.current;
+      const vB = videoBRef.current;
+
+      if (transition === 'wipe-horizontal') {
+        const splitX = Math.round(w * (1 - effectiveMix));
+        if (vA && vA.readyState >= 2 && splitX > 0) {
+          ctx.drawImage(vA, 0, 0, splitX, h, 0, 0, splitX, h);
+        }
+        if (vB && vB.readyState >= 2 && splitX < w) {
+          ctx.drawImage(vB, splitX, 0, w - splitX, h, splitX, 0, w - splitX, h);
+        }
+      } else if (transition === 'zoom-blend') {
+        if (vA && vA.readyState >= 2) {
+          ctx.save();
+          ctx.globalAlpha = 1 - effectiveMix;
+          const scaleA = 1 + effectiveMix * 0.15;
+          ctx.translate(w / 2, h / 2);
+          ctx.scale(scaleA, scaleA);
+          ctx.drawImage(vA, -w / 2, -h / 2, w, h);
+          ctx.restore();
+        }
+        if (vB && vB.readyState >= 2) {
+          ctx.save();
+          ctx.globalAlpha = effectiveMix;
+          ctx.drawImage(vB, 0, 0, w, h);
+          ctx.restore();
+        }
+      } else {
+        // crossfade estándar
+        if (vA && vA.readyState >= 2) {
+          ctx.globalAlpha = 1 - effectiveMix;
+          ctx.drawImage(vA, 0, 0, w, h);
+        }
+        if (vB && vB.readyState >= 2) {
+          ctx.globalAlpha = effectiveMix;
+          ctx.drawImage(vB, 0, 0, w, h);
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      if (showTitler && overlayTitle) {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+        ctx.fillRect(24, h - 72, Math.min(w - 48, 640), 44);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 20px system-ui, sans-serif';
+        ctx.fillText(overlayTitle, 38, h - 43);
+      }
+
+      rafId = requestAnimationFrame(renderFrame);
+    };
+
+    rafId = requestAnimationFrame(renderFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [effectiveMix, overlayTitle, showTitler, transition]);
+
+  const width = resolution === '4k' ? 3840 : 1920;
+  const height = resolution === '4k' ? 2160 : 1080;
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-neutral-950 p-3 text-white">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-bold uppercase tracking-wider text-sky-300">
+          Video Mix · {resolution === '4k' ? '4K UHD (2160p)' : 'Full HD (1080p)'}
+        </span>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={resolution}
+            onChange={(e) => setResolution(e.target.value as VideoOutputResolution)}
+            className="rounded border border-white/15 bg-neutral-900 px-2 py-1 text-xs"
+          >
+            <option value="1080p">Full HD (1920×1080)</option>
+            <option value="4k">4K UHD (3840×2160)</option>
+          </select>
+
+          <select
+            value={transition}
+            onChange={(e) => setTransition(e.target.value as VideoTransitionType)}
+            className="rounded border border-white/15 bg-neutral-900 px-2 py-1 text-xs"
+          >
+            <option value="crossfade">Transición: Crossfade</option>
+            <option value="wipe-horizontal">Transición: Wipe Horizontal</option>
+            <option value="zoom-blend">Transición: Zoom Blend</option>
+          </select>
+
+          <label className="flex items-center gap-1 text-neutral-300">
+            <input
+              type="checkbox"
+              checked={showTitler}
+              onChange={(e) => setShowTitler(e.target.checked)}
+            />
+            Titulador
+          </label>
+        </div>
+      </div>
+
+      {/* Fuentes de video ocultas o en vista previa */}
+      <video ref={videoARef} src={videoUrlA} muted loop playsInline className="hidden" />
+      <video ref={videoBRef} src={videoUrlB} muted loop playsInline className="hidden" />
+
+      <div className="overflow-hidden rounded-lg border border-white/10 bg-black">
+        <canvas
+          ref={canvasRef}
+          width={width}
+          height={height}
+          className="aspect-video w-full object-contain"
+        />
+      </div>
+
+      {!linkToAudioCrossfader && (
+        <div className="flex items-center gap-2 text-xs">
+          <span>Video A</span>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.01}
+            value={manualVideoXfader}
+            onChange={(e) => setManualVideoXfader(Number(e.target.value))}
+            className="flex-1"
+          />
+          <span>Video B</span>
+        </div>
+      )}
+    </div>
+  );
+};
+3. Karaoke con Lista de Participantes y Letras .lrc (src/components/KaraokeStagePanel.tsx)
+Gestiona la cola de cantantes (nombre del participante, canción y ajuste de tono en semitonos), parsea letras sincronizadas .lrc y envía la letra activa a pantalla.
+
+TypeScript
+import React, { useMemo, useState } from 'react';
+
+export interface KaraokeSingerEntry {
+  id: string;
+  singerName: string;
+  songTitle: string;
+  keyShift: number; // -6 .. +6 semitonos
+  lrcText?: string;
+}
+
+interface ParsedLyricLine {
+  timeSec: number;
+  text: string;
+}
+
+function parseLrcLyrics(lrc?: string): ParsedLyricLine[] {
+  if (!lrc) return [];
+  const lines: ParsedLyricLine[] = [];
+  for (const rawLine of lrc.split(/\r?\n/)) {
+    const match = rawLine.match(/^\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\](.*)$/);
+    if (match) {
+      const timeSec = Number(match[1]) * 60 + Number(match[2]);
+      const text = match[3].trim();
+      if (text) lines.push({ timeSec, text });
+    }
+  }
+  return lines.sort((a, b) => a.timeSec - b.timeSec);
+}
+
+interface Props {
+  currentTimeSec: number;
+  onLoadKaraokeEntry?: (entry: KaraokeSingerEntry) => void;
+}
+
+export const KaraokeStagePanel: React.FC<Props> = ({
+  currentTimeSec,
+  onLoadKaraokeEntry,
+}) => {
+  const [queue, setQueue] = useState<KaraokeSingerEntry[]>([
+    {
+      id: 'k1',
+      singerName: 'Carlos M.',
+      songTitle: 'La Camisa Negra (Karaoke)',
+      keyShift: 0,
+      lrcText: '[00:05.00] Tengo la camisa negra\n[00:10.00] Hoy mi amor está de luto',
+    },
+  ]);
+  const [activeId, setActiveId] = useState<string>('k1');
+  const [singerName, setSingerName] = useState('');
+  const [songTitle, setSongTitle] = useState('');
+  const [keyShift, setKeyShift] = useState(0);
+
+  const activeEntry = useMemo(
+    () => queue.find((q) => q.id === activeId) || queue[0],
+    [activeId, queue]
+  );
+
+  const lyrics = useMemo(
+    () => parseLrcLyrics(activeEntry?.lrcText),
+    [activeEntry?.lrcText]
+  );
+
+  const activeLineIndex = useMemo(() => {
+    let idx = 0;
+    for (let i = 0; i < lyrics.length; i++) {
+      if (currentTimeSec >= lyrics[i].timeSec) idx = i;
+    }
+    return idx;
+  }, [currentTimeSec, lyrics]);
+
+  const handleAddSinger = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!singerName.trim() || !songTitle.trim()) return;
+    const entry: KaraokeSingerEntry = {
+      id: `k_${Date.now()}`,
+      singerName: singerName.trim(),
+      songTitle: songTitle.trim(),
+      keyShift,
+    };
+    setQueue((prev) => [...prev, entry]);
+    setSingerName('');
+    setSongTitle('');
+    setKeyShift(0);
+  };
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-neutral-950 p-3 text-white">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-bold uppercase tracking-wider text-amber-300">
+          Karaoke · Lista de Participantes ({queue.length})
+        </span>
+        {activeEntry && (
+          <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+            En turno: {activeEntry.singerName} (Tono {activeEntry.keyShift >= 0 ? `+${activeEntry.keyShift}` : activeEntry.keyShift})
+          </span>
+        )}
+      </div>
+
+      {/* Teleprompter de letra sincronizada */}
+      <div className="rounded-lg border border-white/10 bg-black/80 p-3 text-center">
+        {lyrics.length > 0 ? (
+          <div className="space-y-1">
+            <div className="text-base font-extrabold text-amber-300">
+              {lyrics[activeLineIndex]?.text}
+            </div>
+            <div className="text-xs text-neutral-400">
+              {lyrics[activeLineIndex + 1]?.text || '♪ ♪ ♪'}
+            </div>
+          </div>
+        ) : (
+          <div className="text-xs text-neutral-500">
+            Carga un archivo .lrc o video karaoke para mostrar la letra en pantalla.
+          </div>
+        )}
+      </div>
+
+      {/* Formulario para anotar cantante */}
+      <form onSubmit={handleAddSinger} className="flex flex-wrap gap-1.5 text-xs">
+        <input
+          type="text"
+          value={singerName}
+          onChange={(e) => setSingerName(e.target.value)}
+          placeholder="Nombre del cantante"
+          className="w-36 rounded border border-white/15 bg-neutral-900 px-2.5 py-1 text-white"
+        />
+        <input
+          type="text"
+          value={songTitle}
+          onChange={(e) => setSongTitle(e.target.value)}
+          placeholder="Canción"
+          className="flex-1 rounded border border-white/15 bg-neutral-900 px-2.5 py-1 text-white"
+        />
+        <select
+          value={keyShift}
+          onChange={(e) => setKeyShift(Number(e.target.value))}
+          className="rounded border border-white/15 bg-neutral-900 px-2 py-1 text-white"
+        >
+          {[-4, -3, -2, -1, 0, 1, 2, 3, 4].map((st) => (
+            <option key={st} value={st}>
+              Tono {st >= 0 ? `+${st}` : st}
+            </option>
+          ))}
+        </select>
+        <button
+          type="submit"
+          className="rounded bg-amber-400 px-3 py-1 font-bold text-neutral-950 hover:bg-amber-300"
+        >
+          Agregar Turno
+        </button>
+      </form>
+
+      {/* Cola de turnos */}
+      <div className="max-h-40 space-y-1 overflow-y-auto text-xs">
+        {queue.map((item, idx) => (
+          <div
+            key={item.id}
+            className={`flex items-center justify-between rounded-lg border px-3 py-1.5 ${
+              item.id === activeEntry?.id
+                ? 'border-amber-400/50 bg-amber-500/10'
+                : 'border-white/10 bg-neutral-900/70'
+            }`}
+          >
+            <div className="truncate">
+              <span className="mr-2 font-mono text-neutral-400">#{idx + 1}</span>
+              <strong className="text-white">{item.singerName}</strong> ·{' '}
+              <span className="text-neutral-300">{item.songTitle}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveId(item.id);
+                  onLoadKaraokeEntry?.(item);
+                }}
+                className="rounded bg-emerald-500/20 px-2 py-0.5 font-semibold text-emerald-200 hover:bg-emerald-500/35"
+              >
+                Cargar
+              </button>
+              <button
+                type="button"
+                onClick={() => setQueue((prev) => prev.filter((q) => q.id !== item.id))}
+                className="rounded bg-white/10 px-2 py-0.5 text-neutral-400 hover:bg-white/20"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+Si quieres que conectemos Modo Sandbox, Video Mix o Karaoke directamente a la barra superior de Menahem Pro DJ Programs (donde ya tienes los botones FX Rack, Video Mix, Karaoke y 2da Pantalla), dime cuál conectamos primero.
+
+
+
+- 1. Canal de 2da Pantalla Club con soporte en vivo para Video Mix y Karaoke (src/utils/clubScreenChannel.ts)
+Amplía ClubScreenMode con 'video-mix', 'karaoke' y 'video-karaoke' (video mezclado de fondo con letras de karaoke encima). Como la ventana externa es same-origin, el <canvas> de Video Mix se inyecta directamente mediante captureStream(30) sin latencia ni codificación base64, mientras que las letras y turnos de Karaoke se sincronizan al instante por BroadcastChannel.
+
+TypeScript
+import type { ClubScreenMode, ClubTrackInfo } from '../components/ClubSecondScreenPanel';
+
+export type ExtendedClubScreenMode =
+  | ClubScreenMode
+  | 'video-mix'
+  | 'karaoke'
+  | 'video-karaoke';
+
+export interface ClubKaraokePayload {
+  singerName: string;
+  songTitle: string;
+  keyShift: number;
+  currentLine: string;
+  nextLine: string;
+  upNext: string[];
+}
+
+export interface ClubScreenBroadcastPayload {
+  mode: ExtendedClubScreenMode;
+  linkToAudio: boolean;
+  showOverlayText: boolean;
+  activeTrack: ClubTrackInfo;
+  nextTrack?: ClubTrackInfo;
+  brandLogoUrl?: string;
+  karaoke?: ClubKaraokePayload;
+}
+
+const CHANNEL_NAME = 'menahem_pro_dj_club_screen_v2';
+
+let secondScreenWindowRef: Window | null = null;
+let activeVideoStream: MediaStream | null = null;
+
+export function getSecondScreenWindow(): Window | null {
+  if (secondScreenWindowRef && !secondScreenWindowRef.closed) {
+    return secondScreenWindowRef;
+  }
+  secondScreenWindowRef = null;
+  return null;
+}
+
+export function publishClubScreenState(payload: ClubScreenBroadcastPayload): void {
+  if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+  try {
+    const bc = new BroadcastChannel(CHANNEL_NAME);
+    bc.postMessage(payload);
+    bc.close();
+  } catch {
+    // Evita fallos si el navegador restringe BroadcastChannel
+  }
+}
+
+/**
+ * Conecta el <canvas> de VideoMixRack directamente al <video> de la 2da Pantalla Club.
+ */
+export function attachVideoCanvasToSecondScreen(
+  canvas: HTMLCanvasElement | null,
+  fps = 30
+): boolean {
+  const extWin = getSecondScreenWindow();
+  if (!extWin || !canvas || typeof canvas.captureStream !== 'function') {
+    return false;
+  }
+
+  try {
+    const videoEl = extWin.document.getElementById(
+      'live-video-mix'
+    ) as HTMLVideoElement | null;
+    if (!videoEl) return false;
+
+    if (activeVideoStream) {
+      activeVideoStream.getTracks().forEach((t) => t.stop());
+      activeVideoStream = null;
+    }
+
+    const stream = canvas.captureStream(fps);
+    activeVideoStream = stream;
+    videoEl.srcObject = stream;
+    void videoEl.play().catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function openSyncedClubSecondScreenWindow(
+  initialPayload: ClubScreenBroadcastPayload,
+  videoCanvas?: HTMLCanvasElement | null
+): Window | null {
+  const existing = getSecondScreenWindow();
+  if (existing) {
+    existing.focus();
+    publishClubScreenState(initialPayload);
+    if (videoCanvas) attachVideoCanvasToSecondScreen(videoCanvas);
+    return existing;
+  }
+
+  const extWin = window.open(
+    '',
+    'MenahemClubSecondScreen',
+    'width=1280,height=720,menubar=no,toolbar=no'
+  );
+  if (!extWin) return null;
+
+  secondScreenWindowRef = extWin;
+
+  extWin.document.open();
+  extWin.document.write(`<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>Menahem Pro DJ · 2da Pantalla Club</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at center, #141936 0%, #050711 75%);
+      color: #fff;
+      font-family: system-ui, -apple-system, sans-serif;
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+    }
+    #live-video-mix {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: none;
+      z-index: 1;
+      background: #000;
+    }
+    #stage {
+      position: relative;
+      z-index: 2;
+      width: 100%;
+      max-width: 1120px;
+      padding: 32px;
+    }
+    .cover {
+      width: 240px; height: 240px; border-radius: 999px; object-fit: cover;
+      border: 4px solid rgba(255,255,255,0.25); box-shadow: 0 24px 60px rgba(0,0,0,0.65);
+      margin: 0 auto 22px; display: block;
+    }
+    .title { font-size: 40px; font-weight: 800; letter-spacing: -0.02em; text-shadow: 0 4px 18px rgba(0,0,0,0.8); }
+    .meta { font-size: 18px; color: #cbd5e1; margin-top: 8px; text-shadow: 0 2px 10px rgba(0,0,0,0.8); }
+    .karaoke-box {
+      display: flex; flex-direction: column; align-items: center; gap: 18px;
+      background: rgba(0,0,0,0.58); border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 24px; padding: 36px 42px; backdrop-filter: blur(8px);
+    }
+    .karaoke-singer {
+      font-size: 16px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.14em;
+      color: #fbbf24;
+    }
+    .karaoke-current {
+      font-size: clamp(32px, 4.5vw, 58px); font-weight: 900; line-height: 1.15;
+      color: #fef08a; text-shadow: 0 4px 24px rgba(0,0,0,0.9);
+    }
+    .karaoke-next {
+      font-size: clamp(20px, 2.4vw, 30px); font-weight: 600; color: #cbd5e1; opacity: 0.9;
+    }
+    .karaoke-queue {
+      margin-top: 10px; font-size: 14px; color: #94a3b8;
+    }
+    @keyframes beatPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.05); } }
+  </style>
+</head>
+<body>
+  <video id="live-video-mix" autoplay muted playsinline></video>
+  <div id="stage"></div>
+  <script>
+    const stage = document.getElementById('stage');
+    const videoEl = document.getElementById('live-video-mix');
+    function esc(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function render(data) {
+      if (!data) return;
+      const showVideo = data.mode === 'video-mix' || data.mode === 'video-karaoke';
+      videoEl.style.display = showVideo ? 'block' : 'none';
+
+      if (data.mode === 'fade-black') {
+        videoEl.style.display = 'none';
+        document.body.style.background = '#000';
+        stage.innerHTML = '';
+        return;
+      }
+
+      document.body.style.background = 'radial-gradient(circle at center, #141936 0%, #050711 75%)';
+
+      if (data.mode === 'video-mix') {
+        stage.innerHTML = data.showOverlayText && data.activeTrack?.title
+          ? '<div style="position:fixed;left:32px;bottom:32px;text-align:left;background:rgba(0,0,0,0.6);padding:12px 20px;border-radius:14px;border:1px solid rgba(255,255,255,0.15);">' +
+              '<div style="font-size:22px;font-weight:800;">' + esc(data.activeTrack.title) + '</div>' +
+              '<div style="font-size:14px;color:#cbd5e1;">' + esc(data.activeTrack.artist || '') + '</div>' +
+            '</div>'
+          : '';
+        return;
+      }
+
+      if (data.mode === 'karaoke' || data.mode === 'video-karaoke') {
+        const k = data.karaoke || {};
+        const shiftTxt = typeof k.keyShift === 'number' && k.keyShift !== 0
+          ? ' · Tono ' + (k.keyShift > 0 ? '+' + k.keyShift : k.keyShift)
+          : '';
+        const upNextHtml = Array.isArray(k.upNext) && k.upNext.length > 0
+          ? '<div class="karaoke-queue">Siguientes: ' + k.upNext.map(esc).join(' · ') + '</div>'
+          : '';
+
+        stage.innerHTML = '<div class="karaoke-box">' +
+          '<div class="karaoke-singer">En turno: ' + esc(k.singerName || 'Karaoke en Vivo') + shiftTxt + '</div>' +
+          '<div class="karaoke-current">' + esc(k.currentLine || k.songTitle || '♪ Preparando letra... ♪') + '</div>' +
+          '<div class="karaoke-next">' + esc(k.nextLine || '♪ ♪ ♪') + '</div>' +
+          upNextHtml +
+        '</div>';
+        return;
+      }
+
+      const bpm = Number(data.activeTrack?.bpm || 124);
+      const pulseSec = Math.max(0.25, 60 / bpm);
+      const anim = data.linkToAudio ? 'animation: beatPulse ' + pulseSec + 's infinite ease-in-out;' : '';
+      const imgSrc = data.activeTrack?.coverUrl || data.brandLogoUrl || '';
+
+      stage.innerHTML = (imgSrc ? '<img class="cover" style="' + anim + '" src="' + esc(imgSrc) + '" />' : '') +
+        (data.showOverlayText ? '<div class="title">' + esc(data.activeTrack?.title) + '</div><div class="meta">' + esc(data.activeTrack?.artist || '') + ' · ' + bpm.toFixed(1) + ' BPM</div>' : '');
+    }
+
+    render(${JSON.stringify(initialPayload)});
+    const bc = new BroadcastChannel('${CHANNEL_NAME}');
+    bc.onmessage = (ev) => render(ev.data);
+  </script>
+</body>
+</html>`);
+  extWin.document.close();
+
+  if (videoCanvas) {
+    window.setTimeout(() => attachVideoCanvasToSecondScreen(videoCanvas), 120);
+  }
+
+  return extWin;
+}
+2. Exponer el <canvas> de VideoMixRack y las letras en vivo de KaraokeStagePanel
+Agrega estos dos props mínimos a los componentes creados en el turno anterior:
+
+En src/components/VideoMixRack.tsx:
+
+TypeScript
+// En Props:
+onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
+onProjectVideo?: () => void;
+
+// Dentro del componente (useEffect):
+useEffect(() => {
+  onCanvasReady?.(canvasRef.current);
+  return () => onCanvasReady?.(null);
+}, [onCanvasReady]);
+(Y añade un botón <button type="button" onClick={onProjectVideo}>Proyectar en 2da Pantalla</button> en la barra superior de VideoMixRack.)
+
+En src/components/KaraokeStagePanel.tsx:
+
+TypeScript
+import type { ClubKaraokePayload } from '../utils/clubScreenChannel';
+
+// En Props:
+onLiveKaraokeStateChange?: (payload: ClubKaraokePayload) => void;
+
+// Dentro del componente (useEffect):
+useEffect(() => {
+  if (!activeEntry || !onLiveKaraokeStateChange) return;
+  const currentLine = lyrics[activeLineIndex]?.text || activeEntry.songTitle;
+  const nextLine = lyrics[activeLineIndex + 1]?.text || '♪ ♪ ♪';
+  const upNext = queue
+    .filter((item) => item.id !== activeEntry.id)
+    .slice(0, 3)
+    .map((item) => `${item.singerName} (${item.songTitle})`);
+
+  onLiveKaraokeStateChange({
+    singerName: activeEntry.singerName,
+    songTitle: activeEntry.songTitle,
+    keyShift: activeEntry.keyShift,
+    currentLine,
+    nextLine,
+    upNext,
+  });
+}, [activeEntry, activeLineIndex, lyrics, onLiveKaraokeStateChange, queue]);
+3. Integración conjunta en src/components/BoothTopRacksIntegration.tsx
+Conecta ambos módulos a la 2da Pantalla Club con tres botones directos de salida: Video Mix, Karaoke o Video + Karaoke (video en vivo de fondo + teleprompter de karaoke encima).
+
+TypeScript
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  SandboxModeController,
+  type BoothLiveSnapshot,
+} from '../audio/sandboxModeController';
+import {
+  attachVideoCanvasToSecondScreen,
+  openSyncedClubSecondScreenWindow,
+  publishClubScreenState,
+  type ClubKaraokePayload,
+  type ExtendedClubScreenMode,
+} from '../utils/clubScreenChannel';
+import {
+  createSafeAudioContext,
+  resumeAudioContextSafely,
+} from '../utils/safeBoothGuards';
+import {
+  KaraokeStagePanel,
+  type KaraokeSingerEntry,
+} from './KaraokeStagePanel';
+import { SandboxModeBar } from './SandboxModeBar';
+import {
+  TopRackSwitcherBar,
+  type ActiveRackMode,
+} from './TopRackSwitcherBar';
+import { VideoMixRack } from './VideoMixRack';
+
+interface Props {
+  cueBusInput?: AudioNode | null;
+  audioCtx?: AudioContext | null;
+  crossfader: number;
+  deckA: {
+    id: string;
+    title: string;
+    artist?: string;
+    bpm: number;
+    positionSec: number;
+    isPlaying: boolean;
+    volume: number;
+    audioUrl?: string;
+    videoUrl?: string;
+    coverUrl?: string;
+  };
+  deckB: {
+    id: string;
+    title: string;
+    bpm: number;
+    positionSec: number;
+    isPlaying: boolean;
+    volume: number;
+    videoUrl?: string;
+  };
+  onLoadKaraokeToDeckA?: (entry: KaraokeSingerEntry) => void;
+}
+
+export const BoothTopRacksIntegration: React.FC<Props> = ({
+  cueBusInput,
+  audioCtx,
+  crossfader,
+  deckA,
+  deckB,
+  onLoadKaraokeToDeckA,
+}) => {
+  const [activeRack, setActiveRack] = useState<ActiveRackMode>('off');
+  const [isSandboxActive, setIsSandboxActive] = useState(false);
+  const [secondScreenMode, setSecondScreenMode] =
+    useState<ExtendedClubScreenMode>('cover-art');
+  const [liveKaraoke, setLiveKaraoke] = useState<ClubKaraokePayload | undefined>(
+    undefined
+  );
+
+  const videoCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sandboxCtrlRef = useRef<SandboxModeController | null>(null);
+  const sandboxPosRef = useRef<number>(0);
+
+  // Publica en vivo cada cambio de pista, modo o línea de Karaoke hacia la 2da Pantalla
+  useEffect(() => {
+    publishClubScreenState({
+      mode: secondScreenMode,
+      linkToAudio: true,
+      showOverlayText: true,
+      activeTrack: {
+        title: deckA.title,
+        artist: deckA.artist,
+        bpm: deckA.bpm,
+        coverUrl: deckA.coverUrl,
+      },
+      karaoke: liveKaraoke,
+    });
+  }, [deckA.artist, deckA.bpm, deckA.coverUrl, deckA.title, liveKaraoke, secondScreenMode]);
+
+  const handleOpenOrSwitchSecondScreen = useCallback(
+    (targetMode?: ExtendedClubScreenMode) => {
+      const nextMode = targetMode || secondScreenMode;
+      setSecondScreenMode(nextMode);
+
+      const payload = {
+        mode: nextMode,
+        linkToAudio: true,
+        showOverlayText: true,
+        activeTrack: {
+          title: deckA.title,
+          artist: deckA.artist,
+          bpm: deckA.bpm,
+          coverUrl: deckA.coverUrl,
+        },
+        karaoke: liveKaraoke,
+      };
+
+      openSyncedClubSecondScreenWindow(payload, videoCanvasRef.current);
+
+      if (
+        (nextMode === 'video-mix' || nextMode === 'video-karaoke') &&
+        videoCanvasRef.current
+      ) {
+        attachVideoCanvasToSecondScreen(videoCanvasRef.current);
+      }
+    },
+    [deckA.artist, deckA.bpm, deckA.coverUrl, deckA.title, liveKaraoke, secondScreenMode]
+  );
+
+  const handleCanvasReady = useCallback(
+    (canvas: HTMLCanvasElement | null) => {
+      videoCanvasRef.current = canvas;
+      if (
+        canvas &&
+        (secondScreenMode === 'video-mix' || secondScreenMode === 'video-karaoke')
+      ) {
+        attachVideoCanvasToSecondScreen(canvas);
+      }
+    },
+    [secondScreenMode]
+  );
+
+  const getOrCreateSandbox = useCallback(async () => {
+    if (sandboxCtrlRef.current) return sandboxCtrlRef.current;
+    const ctx = audioCtx || createSafeAudioContext();
+    if (!ctx) return null;
+    await resumeAudioContextSafely(ctx);
+    sandboxCtrlRef.current = new SandboxModeController(
+      ctx,
+      cueBusInput || ctx.destination
+    );
+    return sandboxCtrlRef.current;
+  }, [audioCtx, cueBusInput]);
+
+  const handleToggleSandbox = useCallback(async () => {
+    const ctrl = await getOrCreateSandbox();
+    if (!ctrl) return;
+
+    if (ctrl.isActive()) {
+      ctrl.exitSandbox();
+      setIsSandboxActive(false);
+      return;
+    }
+
+    const snapshot: BoothLiveSnapshot = {
+      capturedAtMs: Date.now(),
+      crossfader,
+      deckA: {
+        trackId: deckA.id,
+        trackTitle: deckA.title,
+        positionSec: deckA.positionSec,
+        isPlaying: deckA.isPlaying,
+        bpm: deckA.bpm,
+        volume: deckA.volume,
+      },
+      deckB: {
+        trackId: deckB.id,
+        trackTitle: deckB.title,
+        positionSec: deckB.positionSec,
+        isPlaying: deckB.isPlaying,
+        bpm: deckB.bpm,
+        volume: deckB.volume,
+      },
+    };
+
+    sandboxPosRef.current = deckA.positionSec;
+    ctrl.enterSandbox(snapshot, deckA.audioUrl, deckA.positionSec);
+    setIsSandboxActive(true);
+  }, [crossfader, deckA, deckB, getOrCreateSandbox]);
+
+  const handleNudgeSandboxSec = useCallback((deltaSec: number) => {
+    const ctrl = sandboxCtrlRef.current;
+    if (!ctrl || !ctrl.isActive()) return;
+    const nextPos = Math.max(0, sandboxPosRef.current + deltaSec);
+    sandboxPosRef.current = nextPos;
+    ctrl.seekSandbox(nextPos);
+  }, []);
+
+  return (
+    <section className="flex flex-col gap-2.5">
+      <TopRackSwitcherBar
+        activeRack={activeRack}
+        onChangeRack={(mode) => {
+          setActiveRack(mode);
+          if (mode === 'video') setSecondScreenMode('video-mix');
+          if (mode === 'karaoke') setSecondScreenMode('karaoke');
+        }}
+        isSandboxActive={isSandboxActive}
+        onToggleSandbox={handleToggleSandbox}
+        onOpenSecondScreen={() => handleOpenOrSwitchSecondScreen()}
+      />
+
+      {/* Selector rápido de proyección a la 2da Pantalla Club */}
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span className="text-neutral-400">Salida 2da Pantalla:</span>
+        {(
+          [
+            ['cover-art', 'Carátula'],
+            ['video-mix', 'Video Mix'],
+            ['karaoke', 'Solo Karaoke'],
+            ['video-karaoke', 'Video + Karaoke'],
+            ['fade-black', 'Fade Black'],
+          ] as const
+        ).map(([mode, label]) => (
+          <button
+            key={mode}
+            type="button"
+            onClick={() => handleOpenOrSwitchSecondScreen(mode)}
+            className={`rounded-md px-2.5 py-1 font-semibold transition ${
+              secondScreenMode === mode
+                ? 'bg-emerald-500 text-neutral-950'
+                : 'border border-white/15 bg-neutral-900 text-neutral-300 hover:bg-neutral-800'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {isSandboxActive && (
+        <SandboxModeBar
+          isSandboxActive={isSandboxActive}
+          onToggleSandbox={handleToggleSandbox}
+          onNudgeSandboxSec={handleNudgeSandboxSec}
+        />
+      )}
+
+      {/* Mantiene VideoMixRack montado en modo video o video-karaoke para no cortar el stream */}
+      {(activeRack === 'video' || secondScreenMode === 'video-karaoke') && (
+        <VideoMixRack
+          videoUrlA={deckA.videoUrl}
+          videoUrlB={deckB.videoUrl}
+          crossfader={crossfader}
+          linkToAudioCrossfader={true}
+          overlayTitle={`${deckA.title} · ${deckA.bpm.toFixed(1)} BPM`}
+          onCanvasReady={handleCanvasReady}
+          onProjectVideo={() => handleOpenOrSwitchSecondScreen('video-mix')}
+        />
+      )}
+
+      {(activeRack === 'karaoke' || secondScreenMode === 'video-karaoke') && (
+        <KaraokeStagePanel
+          currentTimeSec={deckA.positionSec}
+          onLoadKaraokeEntry={onLoadKaraokeToDeckA}
+          onLiveKaraokeStateChange={setLiveKaraoke}
+        />
+      )}
+
+      {activeRack === 'fx' && (
+        <div className="rounded-xl border border-white/10 bg-neutral-950 p-3 text-xs text-neutral-300">
+          FX Rack activo (Delay / Reverb / Filter).
+        </div>
+      )}
+    </section>
+  );
+};
+
+
+
+
+- Para que puedas sacar el Master por los altavoces de tu computadora aunque la DJ2GO2 Touch esté conectada (y seguir usando los audífonos en la mezcladora para el Cue / PFL), hay que hacer dos cosas en CueAudioRouter:
+
+Detectar automáticamente el dispositivo de altavoz interno de la PC (Realtek, Built-in, Speakers, Altavoces, MacBook) y distinguirlo de la interfaz USB de la mezcladora (DJ2GO2, Numark, USB Audio).
+
+Permitir activar un interruptor "Altavoz PC (Master)" que redirige la salida masterAudioEl mediante setSinkId(...) al altavoz interno de la computadora sin desconectar el canal cueAudioEl de la mezcladora.
+
+1. Enrutamiento a Altavoz de la Compu en src/audio/cueAudioRouter.ts
+Agrega este método de detección y la opción forceComputerSpeakers a tu CueAudioRouter:
+
+TypeScript
+export type AudioRoutingMode = 'dual-output' | 'split-mono';
+
+export interface CueAudioConfig {
+  mode: AudioRoutingMode;
+  masterDeviceId?: string;
+  cueDeviceId?: string;
+  cueGain: number;
+  forceComputerSpeakers?: boolean; // Saca Master por altavoz de la PC aunque la mezcladora esté conectada
+}
+
+const CONTROLLER_KEYWORDS = ['dj2go', 'numark', 'pioneer', 'ddj', 'denon', 'traktor', 'hercules', 'usb audio'];
+const PC_SPEAKER_KEYWORDS = ['realtek', 'altavoces', 'speakers', 'built-in', 'macbook', 'internal', 'high definition audio'];
+
+export async function findComputerSpeakerDeviceId(
+  devices: MediaDeviceInfo[]
+): Promise<string | undefined> {
+  const outputs = devices.filter((d) => d.kind === 'audiooutput' && d.deviceId);
+
+  // 1. Busca explícitamente altavoces internos de la compu que NO sean la mezcladora
+  const exactSpeaker = outputs.find((d) => {
+    const label = d.label.toLowerCase();
+    const isController = CONTROLLER_KEYWORDS.some((k) => label.includes(k));
+    const isSpeaker = PC_SPEAKER_KEYWORDS.some((k) => label.includes(k));
+    return isSpeaker && !isController;
+  });
+  if (exactSpeaker) return exactSpeaker.deviceId;
+
+  // 2. Fallback: cualquier salida que no sea 'default' ni la mezcladora USB
+  const nonController = outputs.find((d) => {
+    const label = d.label.toLowerCase();
+    return (
+      d.deviceId !== 'default' &&
+      !CONTROLLER_KEYWORDS.some((k) => label.includes(k))
+    );
+  });
+  return nonController?.deviceId || 'default';
+}
+Dentro de applyConfig(cfg: CueAudioConfig) en CueAudioRouter, aplica el sinkId de forma segura:
+
+TypeScript
+async applyConfig(cfg: CueAudioConfig): Promise<void> {
+  this.applyMode(cfg.mode, cfg.cueGain);
+
+  const devices = await this.listOutputDevices();
+  let targetMasterId = cfg.masterDeviceId;
+
+  if (cfg.forceComputerSpeakers) {
+    targetMasterId = await findComputerSpeakerDeviceId(devices);
+  }
+
+  // Asigna Master (Altavoz de la compu o dispositivo elegido)
+  const masterEl = this.masterAudioEl as HTMLAudioElement & {
+    setSinkId?: (id: string) => Promise<void>;
+  };
+  if (masterEl.setSinkId && targetMasterId) {
+    try {
+      await masterEl.setSinkId(targetMasterId);
+    } catch {
+      // Si el navegador bloquea el cambio sin permiso de micrófono/audio, usa default
+    }
+  }
+
+  // Mantiene Cue / Audífonos en la mezcladora (si está en modo dual-output)
+  const cueEl = this.cueAudioEl as HTMLAudioElement & {
+    setSinkId?: (id: string) => Promise<void>;
+  };
+  if (cfg.mode === 'dual-output' && cueEl.setSinkId && cfg.cueDeviceId) {
+    try {
+      await cueEl.setSinkId(cfg.cueDeviceId);
+    } catch {
+      // Ignora si el dispositivo no está disponible
+    }
+  }
+}
+Nota importante de Chrome / Edge: Para que enumerateDevices() muestre los nombres reales de tus altavoces (Realtek, Altavoces, DJ2GO2 Touch) y permita cambiar de salida con setSinkId, el navegador necesita permiso de audio una sola vez (navigator.mediaDevices.getUserMedia({ audio: true }) y cerrar el stream de inmediato).
+
+2. Botón rápido "Altavoz PC" en la barra superior y en DjSettingsModal.tsx
+En MenahemDjBoothShell.tsx (en tu barra superior junto a Master En Vivo / MIDI):
+
+TypeScript
+<button
+  type="button"
+  onClick={() =>
+    handleAudioConfigChange({
+      ...audioConfig,
+      forceComputerSpeakers: !audioConfig.forceComputerSpeakers,
+    })
+  }
+  className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition ${
+    audioConfig.forceComputerSpeakers
+      ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
+      : 'border-white/15 bg-neutral-900 text-neutral-300 hover:bg-neutral-800'
+  }`}
+>
+  {audioConfig.forceComputerSpeakers ? 'Altavoz PC: ON' : 'Altavoz PC'}
+</button>
+Y en DjSettingsModal.tsx, justo encima del selector de Salida Master:
+
+TypeScript
+<label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/15 bg-neutral-900 px-3 py-2 text-xs">
+  <span>Usar altavoz de mi compu para Master (aunque la mezcladora esté conectada)</span>
+  <input
+    type="checkbox"
+    checked={Boolean(audioConfig.forceComputerSpeakers)}
+    onChange={(e) =>
+      onChangeAudioConfig({
+        ...audioConfig,
+        forceComputerSpeakers: e.target.checked,
+      })
+    }
+    className="h-4 w-4 accent-emerald-500"
+  />
+</label>
+
+
+
+- Aquí tienes los códigos completos y listos para pegar en tu proyecto para resolver tanto la visibilidad de **Stems 2.0** en los Decks A y B como el enrutamiento de audio (**Detectar Nombres**, **Audio en ambos lados** y **Auto-detectar Cue USB**).
+
+---
+
+### 1. Enrutador de Audio PC + Mezcladora USB (`src/audio/cueAudioRouter.ts`)
+
+Desbloquea los nombres reales de tus altavoces y de la `DJ2GO2 Touch` pidiendo permiso de audio una vez (cerrando el micrófono al instante), envía el Master simultáneamente a ambos dispositivos (`mirrorMasterToBoth`) y auto-asigna los audífonos (`Cue`) al controlador USB.
+
+```ts
+export type AudioRoutingMode = 'dual-output' | 'split-mono';
+
+export interface CueAudioConfig {
+  mode: AudioRoutingMode;
+  masterDeviceId?: string;
+  cueDeviceId?: string;
+  cueGain: number;
+  forceComputerSpeakers?: boolean; // Master por altavoces de la compu
+  mirrorMasterToBoth?: boolean;    // Master simultáneo en Altavoz PC + Mezcladora USB
+  autoDetectUsbCue?: boolean;      // Auto-asigna Cue/Audífonos al USB DJ2GO2
+}
+
+type AudioElWithSink = HTMLAudioElement & {
+  setSinkId?: (id: string) => Promise<void>;
+};
+
+const CONTROLLER_KEYWORDS = [
+  'dj2go',
+  'numark',
+  'pioneer',
+  'ddj',
+  'denon',
+  'traktor',
+  'hercules',
+  'rane',
+  'usb audio',
+];
+
+const PC_SPEAKER_KEYWORDS = [
+  'realtek',
+  'altavoces',
+  'speakers',
+  'built-in',
+  'macbook',
+  'internal',
+  'high definition audio',
+];
+
+export function findComputerSpeakerDeviceId(
+  devices: MediaDeviceInfo[]
+): string | undefined {
+  const outputs = devices.filter((d) => d.kind === 'audiooutput' && d.deviceId);
+
+  const exactSpeaker = outputs.find((d) => {
+    const label = d.label.toLowerCase();
+    const isController = CONTROLLER_KEYWORDS.some((k) => label.includes(k));
+    const isSpeaker = PC_SPEAKER_KEYWORDS.some((k) => label.includes(k));
+    return isSpeaker && !isController;
+  });
+  if (exactSpeaker) return exactSpeaker.deviceId;
+
+  const nonController = outputs.find((d) => {
+    const label = d.label.toLowerCase();
+    return (
+      d.deviceId !== 'default' &&
+      !CONTROLLER_KEYWORDS.some((k) => label.includes(k))
+    );
+  });
+  return nonController?.deviceId || 'default';
+}
+
+export function findUsbControllerDeviceId(
+  devices: MediaDeviceInfo[]
+): string | undefined {
+  const outputs = devices.filter((d) => d.kind === 'audiooutput' && d.deviceId);
+  const controller = outputs.find((d) => {
+    const label = d.label.toLowerCase();
+    return CONTROLLER_KEYWORDS.some((k) => label.includes(k));
+  });
+  return controller?.deviceId;
+}
+
+export class CueAudioRouter {
+  private ctx: AudioContext;
+  private masterGain: GainNode;
+  private cueGainNode: GainNode;
+
+  private masterDest: MediaStreamAudioDestinationNode;
+  private mirrorMasterDest: MediaStreamAudioDestinationNode;
+  private cueDest: MediaStreamAudioDestinationNode;
+
+  private masterAudioEl: AudioElWithSink;
+  private mirrorMasterAudioEl: AudioElWithSink;
+  private cueAudioEl: AudioElWithSink;
+
+  private merger: ChannelMergerNode | null = null;
+
+  constructor(ctx: AudioContext) {
+    this.ctx = ctx;
+    this.masterGain = this.ctx.createGain();
+    this.cueGainNode = this.ctx.createGain();
+
+    this.masterDest = this.ctx.createMediaStreamDestination();
+    this.mirrorMasterDest = this.ctx.createMediaStreamDestination();
+    this.cueDest = this.ctx.createMediaStreamDestination();
+
+    this.masterAudioEl = new Audio() as AudioElWithSink;
+    this.masterAudioEl.srcObject = this.masterDest.stream;
+    this.masterAudioEl.autoplay = true;
+
+    this.mirrorMasterAudioEl = new Audio() as AudioElWithSink;
+    this.mirrorMasterAudioEl.srcObject = this.mirrorMasterDest.stream;
+    this.mirrorMasterAudioEl.autoplay = true;
+    this.mirrorMasterAudioEl.muted = true;
+
+    this.cueAudioEl = new Audio() as AudioElWithSink;
+    this.cueAudioEl.srcObject = this.cueDest.stream;
+    this.cueAudioEl.autoplay = true;
+
+    this.applyMode('dual-output', 1.0, false);
+  }
+
+  getMasterInput(): GainNode {
+    return this.masterGain;
+  }
+
+  getCueInput(): GainNode {
+    return this.cueGainNode;
+  }
+
+  private safeDisconnect(node: AudioNode | null | undefined): void {
+    if (!node) return;
+    try {
+      node.disconnect();
+    } catch {
+      // Ignora si el nodo no estaba conectado
+    }
+  }
+
+  async unlockAndListOutputDevices(): Promise<{
+    devices: MediaDeviceInfo[];
+    permissionGranted: boolean;
+  }> {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.enumerateDevices
+    ) {
+      return { devices: [], permissionGranted: false };
+    }
+
+    let permissionGranted = false;
+    try {
+      if (navigator.mediaDevices.getUserMedia) {
+        const tempStream = await navigator.mediaDevices.getUserMedia({
+          audio: true,
+        });
+        tempStream.getTracks().forEach((track) => track.stop());
+        permissionGranted = true;
+      }
+    } catch {
+      permissionGranted = false;
+    }
+
+    const all = await navigator.mediaDevices.enumerateDevices();
+    const outputs = all.filter((d) => d.kind === 'audiooutput');
+    return { devices: outputs, permissionGranted };
+  }
+
+  async listOutputDevices(): Promise<MediaDeviceInfo[]> {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.enumerateDevices
+    ) {
+      return [];
+    }
+    const all = await navigator.mediaDevices.enumerateDevices();
+    return all.filter((d) => d.kind === 'audiooutput');
+  }
+
+  private applyMode(
+    mode: AudioRoutingMode,
+    cueGain: number,
+    mirrorMasterToBoth: boolean
+  ): void {
+    this.safeDisconnect(this.masterGain);
+    this.safeDisconnect(this.cueGainNode);
+    this.safeDisconnect(this.merger);
+
+    this.cueGainNode.gain.value = Math.min(1.5, Math.max(0, cueGain));
+
+    if (mode === 'split-mono') {
+      const mSplit = this.ctx.createChannelSplitter(2);
+      const cSplit = this.ctx.createChannelSplitter(2);
+      this.merger = this.ctx.createChannelMerger(2);
+
+      const mMono = this.ctx.createGain();
+      mMono.gain.value = 0.5;
+      const cMono = this.ctx.createGain();
+      cMono.gain.value = 0.5;
+
+      this.masterGain.connect(mSplit);
+      mSplit.connect(mMono, 0);
+      mSplit.connect(mMono, 1);
+      mMono.connect(this.merger, 0, 1);
+
+      this.cueGainNode.connect(cSplit);
+      cSplit.connect(cMono, 0);
+      cSplit.connect(cMono, 1);
+      cMono.connect(this.merger, 0, 0);
+
+      this.merger.connect(this.masterDest);
+      this.cueAudioEl.muted = true;
+      this.masterAudioEl.muted = false;
+      this.mirrorMasterAudioEl.muted = true;
+    } else {
+      this.masterGain.connect(this.masterDest);
+      this.cueGainNode.connect(this.cueDest);
+
+      if (mirrorMasterToBoth) {
+        this.masterGain.connect(this.mirrorMasterDest);
+        this.mirrorMasterAudioEl.muted = false;
+      } else {
+        this.mirrorMasterAudioEl.muted = true;
+      }
+
+      this.cueAudioEl.muted = false;
+      this.masterAudioEl.muted = false;
+    }
+  }
+
+  private async setElementSinkSafely(
+    el: AudioElWithSink,
+    deviceId: string | undefined
+  ): Promise<void> {
+    if (!el.setSinkId || !deviceId) return;
+    try {
+      await el.setSinkId(deviceId);
+    } catch {
+      // Ignora si el dispositivo fue desconectado o requiere permiso previo
+    }
+  }
+
+  async applyConfig(cfg: CueAudioConfig): Promise<{
+    resolvedMasterId?: string;
+    resolvedMirrorId?: string;
+    resolvedCueId?: string;
+  }> {
+    const mirror = Boolean(cfg.mirrorMasterToBoth);
+    this.applyMode(cfg.mode, cfg.cueGain, mirror);
+
+    const devices = await this.listOutputDevices();
+    const pcSpeakerId = findComputerSpeakerDeviceId(devices);
+    const usbControllerId = findUsbControllerDeviceId(devices);
+
+    let targetMasterId = cfg.masterDeviceId;
+    if (cfg.forceComputerSpeakers || mirror) {
+      targetMasterId = pcSpeakerId || cfg.masterDeviceId || 'default';
+    }
+    await this.setElementSinkSafely(this.masterAudioEl, targetMasterId);
+
+    let targetMirrorId: string | undefined;
+    if (mirror && cfg.mode === 'dual-output') {
+      targetMirrorId = usbControllerId || cfg.masterDeviceId;
+      if (targetMirrorId && targetMirrorId !== targetMasterId) {
+        await this.setElementSinkSafely(this.mirrorMasterAudioEl, targetMirrorId);
+        void this.mirrorMasterAudioEl.play().catch(() => {});
+      } else {
+        this.mirrorMasterAudioEl.muted = true;
+      }
+    }
+
+    let targetCueId = cfg.cueDeviceId;
+    if (
+      (cfg.autoDetectUsbCue ?? true) &&
+      (cfg.forceComputerSpeakers || !targetCueId) &&
+      usbControllerId
+    ) {
+      targetCueId = usbControllerId;
+    }
+
+    if (cfg.mode === 'dual-output' && targetCueId) {
+      await this.setElementSinkSafely(this.cueAudioEl, targetCueId);
+    }
+
+    void this.masterAudioEl.play().catch(() => {});
+    if (!this.cueAudioEl.muted) {
+      void this.cueAudioEl.play().catch(() => {});
+    }
+
+    return {
+      resolvedMasterId: targetMasterId,
+      resolvedMirrorId: targetMirrorId,
+      resolvedCueId: targetCueId,
+    };
+  }
+}
+
+```
+
+---
+
+### 2. Panel de Configuración de Audio (`src/components/AudioRoutingSettingsSection.tsx`)
+
+Incluye el botón **Detectar Nombres de Audio**, el listener `devicechange` y los interruptores de **Altavoz PC**, **Audio en ambos lados** y **Auto-detectar Cue USB**.
+
+```tsx
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  findComputerSpeakerDeviceId,
+  findUsbControllerDeviceId,
+  type CueAudioConfig,
+  type CueAudioRouter,
+} from '../audio/cueAudioRouter';
+
+interface Props {
+  router: CueAudioRouter | null;
+  audioConfig: CueAudioConfig;
+  onChangeAudioConfig: (next: CueAudioConfig) => void;
+}
+
+export const AudioRoutingSettingsSection: React.FC<Props> = ({
+  router,
+  audioConfig,
+  onChangeAudioConfig,
+}) => {
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [namesUnlocked, setNamesUnlocked] = useState(false);
+
+  const refreshDevices = useCallback(async () => {
+    if (!router) return;
+    const list = await router.listOutputDevices();
+    setDevices(list);
+    setNamesUnlocked(list.some((d) => Boolean(d.label && d.label.trim())));
+  }, [router]);
+
+  useEffect(() => {
+    void refreshDevices();
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices) return;
+
+    const handleDeviceChange = () => {
+      void refreshDevices();
+    };
+    navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+    };
+  }, [refreshDevices]);
+
+  const handleUnlockNames = async () => {
+    if (!router) return;
+    const res = await router.unlockAndListOutputDevices();
+    setDevices(res.devices);
+    setNamesUnlocked(
+      res.permissionGranted || res.devices.some((d) => Boolean(d.label))
+    );
+
+    const usbId = findUsbControllerDeviceId(res.devices);
+    const pcId = findComputerSpeakerDeviceId(res.devices);
+
+    onChangeAudioConfig({
+      ...audioConfig,
+      autoDetectUsbCue: true,
+      masterDeviceId: audioConfig.forceComputerSpeakers
+        ? pcId || audioConfig.masterDeviceId
+        : audioConfig.masterDeviceId || pcId,
+      cueDeviceId: usbId || audioConfig.cueDeviceId,
+    });
+  };
+
+  return (
+    <div className="flex flex-col gap-3 rounded-xl border border-white/10 bg-neutral-950 p-3 text-xs text-white">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h4 className="font-bold text-white">Enrutamiento de Audio (PC y USB)</h4>
+          <p className="text-[11px] text-neutral-400">
+            {namesUnlocked
+              ? 'Dispositivos detectados con nombre real.'
+              : 'Si ves nombres genéricos, ábrelo en pestaña nueva y pulsa Detectar Nombres.'}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleUnlockNames}
+          className="rounded-lg bg-sky-500 px-3 py-1.5 font-bold text-neutral-950 hover:bg-sky-400"
+        >
+          Detectar Nombres de Audio
+        </button>
+      </div>
+
+      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-neutral-900 px-3 py-2">
+        <span>Usar altavoz de mi compu para Master (aunque esté conectada la mezcladora)</span>
+        <input
+          type="checkbox"
+          checked={Boolean(audioConfig.forceComputerSpeakers)}
+          onChange={(e) =>
+            onChangeAudioConfig({
+              ...audioConfig,
+              forceComputerSpeakers: e.target.checked,
+              mirrorMasterToBoth: e.target.checked
+                ? audioConfig.mirrorMasterToBoth
+                : false,
+            })
+          }
+          className="h-4 w-4 accent-emerald-500"
+        />
+      </label>
+
+      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-neutral-900 px-3 py-2">
+        <span>Audio en ambos lados (Master simultáneo en Altavoz PC + Mezcladora USB)</span>
+        <input
+          type="checkbox"
+          checked={Boolean(audioConfig.mirrorMasterToBoth)}
+          onChange={(e) =>
+            onChangeAudioConfig({
+              ...audioConfig,
+              mirrorMasterToBoth: e.target.checked,
+              forceComputerSpeakers: e.target.checked
+                ? true
+                : audioConfig.forceComputerSpeakers,
+            })
+          }
+          className="h-4 w-4 accent-emerald-500"
+        />
+      </label>
+
+      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-neutral-900 px-3 py-2">
+        <span>Auto-detectar audífonos (Cue / PFL) en mezcladora USB (DJ2GO2 Touch)</span>
+        <input
+          type="checkbox"
+          checked={audioConfig.autoDetectUsbCue ?? true}
+          onChange={(e) =>
+            onChangeAudioConfig({
+              ...audioConfig,
+              autoDetectUsbCue: e.target.checked,
+            })
+          }
+          className="h-4 w-4 accent-amber-400"
+        />
+      </label>
+
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <label className="flex flex-col gap-1">
+          <span className="text-[11px] text-neutral-400">Salida Master Principal:</span>
+          <select
+            value={audioConfig.masterDeviceId || ''}
+            onChange={(e) =>
+              onChangeAudioConfig({
+                ...audioConfig,
+                masterDeviceId: e.target.value,
+              })
+            }
+            className="rounded border border-white/15 bg-neutral-900 px-2 py-1.5 text-xs text-white"
+          >
+            <option value="">
+              Automático ({audioConfig.forceComputerSpeakers ? 'Altavoz PC' : 'Predeterminado'})
+            </option>
+            {devices.map((d, idx) => (
+              <option key={d.deviceId || idx} value={d.deviceId}>
+                {d.label || `Salida de audio ${idx + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-1">
+          <span className="text-[11px] text-neutral-400">Salida Audífonos (Cue / PFL):</span>
+          <select
+            value={audioConfig.cueDeviceId || ''}
+            onChange={(e) =>
+              onChangeAudioConfig({
+                ...audioConfig,
+                cueDeviceId: e.target.value,
+              })
+            }
+            className="rounded border border-white/15 bg-neutral-900 px-2 py-1.5 text-xs text-white"
+          >
+            <option value="">Automático (Mezcladora USB)</option>
+            {devices.map((d, idx) => (
+              <option key={d.deviceId || idx} value={d.deviceId}>
+                {d.label || `Salida de audio ${idx + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+    </div>
+  );
+};
+
+```
+
+---
+
+### 3. Bloque visible `STEMS 2.0` para cada Deck (`src/components/DeckStems2Section.tsx`)
+
+Pega este componente directamente dentro de tu tarjeta de **Deck A** y **Deck B** (por ejemplo, justo debajo de la fila de botones `VINYL / SLIP / LOCK / AiLoops`) para que el panel **STEMS 2.0** aparezca abierto por defecto y con ondas RGB, pads y mapeo VDJScript visibles sin tener que buscarlo en menús.
+
+```tsx
+import React, { useState } from 'react';
+import {
+  DEFAULT_STEM_MIX,
+  type RgbWaveformSlice,
+  type StemMixState,
+  type StemsRealtimeMode,
+  type WaveformColorMode,
+} from '../audio/stems2Engine';
+import { StemsRgbAndMappingPanel } from './StemsRgbAndMappingPanel';
+
+interface Props {
+  deckLabel: 'A' | 'B';
+  trackTitle: string;
+  rgbSlices?: RgbWaveformSlice[];
+  stemsState?: StemMixState;
+  onChangeStemsState: (next: StemMixState) => void;
+  onPrepareTrackStems?: () => void;
+  isPreparing?: boolean;
+  defaultOpen?: boolean;
+}
+
+export const DeckStems2Section: React.FC<Props> = ({
+  deckLabel,
+  trackTitle,
+  rgbSlices,
+  stemsState = DEFAULT_STEM_MIX,
+  onChangeStemsState,
+  onPrepareTrackStems,
+  isPreparing = false,
+  defaultOpen = true,
+}) => {
+  const [isOpen, setIsOpen] = useState(defaultOpen);
+  const [realtimeMode, setRealtimeMode] = useState<StemsRealtimeMode>('always');
+  const [colorMode, setColorMode] = useState<WaveformColorMode>('stems-rgb');
+
+  return (
+    <div className="mt-2 flex flex-col gap-2">
+      <div className="flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => setIsOpen((v) => !v)}
+          className={`flex items-center gap-2 rounded-lg border px-3 py-1 text-xs font-extrabold tracking-wide transition ${
+            isOpen
+              ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+              : 'border-white/15 bg-neutral-900 text-neutral-300 hover:bg-neutral-800'
+          }`}
+        >
+          <span>STEMS 2.0 · DECK {deckLabel}</span>
+          <span className="text-[10px] opacity-80">
+            {isOpen ? '▲ Ocultar' : '▼ Desplegar'}
+          </span>
+        </button>
+
+        <span className="text-[11px] text-neutral-400">
+          Vocal · Instru · Bass · Kick · HiHat
+        </span>
+      </div>
+
+      {isOpen && (
+        <StemsRgbAndMappingPanel
+          deckLabel={deckLabel}
+          trackTitle={trackTitle}
+          rgbSlices={rgbSlices}
+          stemsState={stemsState}
+          onChangeStemsState={onChangeStemsState}
+          realtimeMode={realtimeMode}
+          onChangeRealtimeMode={setRealtimeMode}
+          colorMode={colorMode}
+          onChangeColorMode={setColorMode}
+          onPrepareTrackStems={onPrepareTrackStems}
+          isPreparing={isPreparing}
+        />
+      )}
+    </div>
+  );
+};
+
+```
+
+### Cómo montarlo en tu Deck (`App.tsx` o `DeckCard.tsx`)
+
+```tsx
+<DeckStems2Section
+  deckLabel="A"
+  trackTitle={deckA.title}
+  rgbSlices={deckA.rgbSlices}
+  stemsState={deckA.stems}
+  onChangeStemsState={(nextStems) => handleUpdateDeckStems('A', nextStems)}
+  onPrepareTrackStems={() => handlePrepareStems('A')}
+  defaultOpen={true}
+/>
+
+```
+
+*Verificación:* Abre la app en una **pestaña nueva** de Chrome/Edge, pulsa **Detectar Nombres de Audio** para ver tus salidas reales y verifica que en Deck A y Deck B aparezca desplegado el bloque **`STEMS 2.0`** con sus 5 botones y la onda RGB.

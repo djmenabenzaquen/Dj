@@ -1,0 +1,309 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isPrimaryBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'djmenabenzaquen@gmail.com';
+    }
+
+    function isAdmin() {
+      return isPrimaryBootstrapAdmin() ||
+        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidUserPublic(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'role', 'themeMode', 'skinLayout',
+          'eqMode', 'quotaLimitGb', 'quotaUsedBytes', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'photoUrl', 'role', 'themeMode', 'skinLayout',
+          'eqMode', 'keyDisplayMode', 'headphoneMode', 'speakerMode',
+          'quotaLimitGb', 'quotaUsedBytes', 'allowAiAppChanges',
+          'allowAiLiveRecommendations', 'sixMonthMajorUpdateAnchor', 'updatedAt'
+        ])
+        && data.uid == uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.role in ['user', 'admin']
+        && data.themeMode in ['dark', 'light']
+        && data.skinLayout in ['starter', 'essentials', 'pro', 'performance']
+        && data.eqMode in ['classic', 'ezremix', 'moderneq', 'stems5']
+        && (!('keyDisplayMode' in data) || data.keyDisplayMode in ['musical', 'harmonic'])
+        && (!('headphoneMode' in data) || data.headphoneMode in ['aux_wired', 'bluetooth_headphones', 'split_mono_cue'])
+        && (!('speakerMode' in data) || data.speakerMode in ['pure_aux_35mm', 'dj2go2_main_out', 'bluetooth_speaker'])
+        && data.quotaLimitGb is number && data.quotaLimitGb >= 1 && data.quotaLimitGb <= 2048
+        && data.quotaUsedBytes is number && data.quotaUsedBytes >= 0
+        && (!('allowAiAppChanges' in data) || data.allowAiAppChanges is bool)
+        && (!('allowAiLiveRecommendations' in data) || data.allowAiLiveRecommendations is bool)
+        && (!('sixMonthMajorUpdateAnchor' in data) || (data.sixMonthMajorUpdateAnchor is string && data.sixMonthMajorUpdateAnchor.size() <= 40))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'age', 'sex', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'age', 'sex', 'pinHash', 'rememberDevice', 'updatedAt'])
+        && data.uid == uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.age is number && data.age >= 10 && data.age <= 120
+        && data.sex in ['M', 'F', 'O']
+        && (!('pinHash' in data) || (data.pinHash is string && data.pinHash.size() <= 256))
+        && (!('rememberDevice' in data) || data.rememberDevice is bool)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLibraryTrack(data, uid, trackId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'title', 'bpm', 'camelotKey', 'updatedAt'])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'title', 'artist', 'genre', 'bpm', 'camelotKey',
+          'musicalKey', 'rating', 'crateColor', 'deleteLocked', 'trimStartSec',
+          'trimEndSec', 'gainDb', 'hotCues', 'updatedAt'
+        ])
+        && data.id == trackId
+        && data.ownerUid == uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && (!('artist' in data) || (data.artist is string && data.artist.size() <= 120))
+        && (!('genre' in data) || (data.genre is string && data.genre.size() <= 60))
+        && data.bpm is number && data.bpm >= 30 && data.bpm <= 280
+        && data.camelotKey is string && data.camelotKey.size() >= 1 && data.camelotKey.size() <= 12
+        && (!('musicalKey' in data) || (data.musicalKey is string && data.musicalKey.size() <= 16))
+        && (!('rating' in data) || (data.rating is number && data.rating >= 0 && data.rating <= 5))
+        && (!('crateColor' in data) || (data.crateColor is string && data.crateColor.size() <= 24))
+        && (!('deleteLocked' in data) || data.deleteLocked is bool)
+        && (!('trimStartSec' in data) || (data.trimStartSec is number && data.trimStartSec >= 0))
+        && (!('trimEndSec' in data) || (data.trimEndSec is number && data.trimEndSec >= 0))
+        && (!('trimStartSec' in data) || !('trimEndSec' in data) || data.trimEndSec >= data.trimStartSec)
+        && (!('gainDb' in data) || (data.gainDb is number && data.gainDb >= -24 && data.gainDb <= 24))
+        && (!('hotCues' in data) || (data.hotCues is list && data.hotCues.size() <= 8))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonkeyChat(data, uid, chatId) {
+      return data.keys().hasAll(['id', 'ownerUid', 'title', 'voiceId', 'messages', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'title', 'voiceId', 'messages', 'updatedAt'])
+        && data.id == chatId
+        && data.ownerUid == uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.voiceId in ['m1', 'm2', 'm3', 'f1', 'f2', 'f3']
+        && data.messages is list && data.messages.size() <= 50
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, uid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.uid == uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && (!('grantedBy' in data) || (data.grantedBy is string && data.grantedBy.size() <= 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdminInvite(data, inviteId) {
+      return data.keys().hasAll(['id', 'email', 'invitedByUid', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'email', 'invitedByUid', 'status', 'createdAt'])
+        && data.id == inviteId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.invitedByUid is string && data.invitedByUid.size() >= 1 && data.invitedByUid.size() <= 128
+        && data.status in ['pending', 'accepted', 'revoked']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidIngresoLog(data, entryId) {
+      return data.keys().hasAll(['id', 'uid', 'username', 'email', 'role', 'quotaLabel', 'mode', 'createdAt'])
+        && data.keys().hasOnly(['id', 'uid', 'username', 'email', 'role', 'quotaLabel', 'mode', 'deviceLabel', 'createdAt'])
+        && data.id == entryId
+        && data.uid == request.auth.uid
+        && data.username is string && data.username.size() >= 1 && data.username.size() <= 80
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.role in ['admin', 'user']
+        && data.quotaLabel in ['2 TB', '500 GB']
+        && data.mode in ['online', 'offline']
+        && (!('deviceLabel' in data) || (data.deviceLabel is string && data.deviceLabel.size() <= 80))
+        && data.createdAt == request.time;
+    }
+
+    function isValidSystemNotice(data) {
+      return data.keys().hasAll(['version', 'title', 'notes', 'publishedByEmail', 'createdAt'])
+        && data.keys().hasOnly(['version', 'title', 'notes', 'publishedByEmail', 'createdAt'])
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 32
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.notes is string && data.notes.size() >= 1 && data.notes.size() <= 1000
+        && data.publishedByEmail is string && data.publishedByEmail.size() >= 3 && data.publishedByEmail.size() <= 160
+        && data.createdAt is timestamp;
+    }
+
+    // Connection test helper document (read-only ping)
+    match /test/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+    }
+
+    // User public booth state & quotas
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(uid)
+        && isVerifiedUser()
+        && isOwner(uid)
+        && isValidUserPublic(incoming(), uid)
+        && incoming().updatedAt == request.time
+        && (
+          (isPrimaryBootstrapAdmin() && incoming().role == 'admin' && incoming().quotaLimitGb == 2048)
+          || (incoming().role == 'user' && incoming().quotaLimitGb == 500)
+        );
+
+      allow update: if isValidId(uid)
+        && isVerifiedUser()
+        && isValidUserPublic(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(uid)
+            && incoming().role == existing().role
+            && incoming().quotaLimitGb == existing().quotaLimitGb
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoUrl', 'themeMode', 'skinLayout', 'eqMode',
+              'keyDisplayMode', 'headphoneMode', 'speakerMode', 'quotaUsedBytes',
+              'allowAiAppChanges', 'allowAiLiveRecommendations',
+              'sixMonthMajorUpdateAnchor', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(uid) && isAdmin();
+
+      // Isolated PII
+      match /private/{docId} {
+        allow get: if isValidId(uid) && isValidId(docId) && (isOwner(uid) || isAdmin());
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create: if isValidId(uid) && isValidId(docId)
+          && isVerifiedUser() && isOwner(uid)
+          && isValidUserPrivate(incoming(), uid)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(docId)
+          && isVerifiedUser() && (isOwner(uid) || isAdmin())
+          && isValidUserPrivate(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(uid) && isValidId(docId) && (isOwner(uid) || isAdmin());
+      }
+
+      // Synced library tracks
+      match /libraryTracks/{trackId} {
+        allow get: if isValidId(uid) && isValidId(trackId) && (isOwner(uid) || isAdmin());
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create: if isValidId(uid) && isValidId(trackId)
+          && isVerifiedUser() && isOwner(uid)
+          && isValidLibraryTrack(incoming(), uid, trackId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(trackId)
+          && isVerifiedUser() && (isOwner(uid) || isAdmin())
+          && isValidLibraryTrack(incoming(), uid, trackId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(uid) && isValidId(trackId) && (isOwner(uid) || isAdmin());
+      }
+
+      // Synced DJ Monkey AI chats
+      match /monkeyChats/{chatId} {
+        allow get: if isValidId(uid) && isValidId(chatId) && (isOwner(uid) || isAdmin());
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create: if isValidId(uid) && isValidId(chatId)
+          && isVerifiedUser() && isOwner(uid)
+          && isValidMonkeyChat(incoming(), uid, chatId)
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(uid) && isValidId(chatId)
+          && isVerifiedUser() && (isOwner(uid) || isAdmin())
+          && isValidMonkeyChat(incoming(), uid, chatId)
+          && incoming().id == existing().id
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().updatedAt == request.time;
+        allow delete: if isValidId(uid) && isValidId(chatId) && (isOwner(uid) || isAdmin());
+      }
+    }
+
+    // Verified administrators
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid)
+        && isVerifiedUser()
+        && isValidAdminRecord(incoming(), uid)
+        && incoming().createdAt == request.time
+        && (isPrimaryBootstrapAdmin() || isAdmin());
+      allow update, delete: if isValidId(uid) && isAdmin();
+    }
+
+    // Admin invitations
+    match /adminInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(inviteId)
+        && isAdmin()
+        && isValidAdminInvite(incoming(), inviteId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(inviteId)
+        && isAdmin()
+        && isValidAdminInvite(incoming(), inviteId)
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(inviteId) && isAdmin();
+    }
+
+    // Ingresos ledger
+    match /ingresos/{entryId} {
+      allow get: if isValidId(entryId) && (isAdmin() || (isSignedIn() && existing().uid == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isValidId(entryId)
+        && isVerifiedUser()
+        && isValidIngresoLog(incoming(), entryId)
+        && (incoming().role == 'user' || isAdmin());
+      allow update, delete: if isValidId(entryId) && isAdmin();
+    }
+
+    // System opt-in update notices
+    match /system/{docId} {
+      allow get: if isValidId(docId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isValidId(docId)
+        && isAdmin()
+        && isValidSystemNotice(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(docId)
+        && isAdmin()
+        && isValidSystemNotice(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(docId) && isAdmin();
+    }
+  }
+}

@@ -1,0 +1,170 @@
+{
+  "entities": {
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Public DJ booth preferences, quota metadata, and AI permission flags for a user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "themeMode": { "type": "string", "enum": ["dark", "light"] },
+        "skinLayout": { "type": "string", "enum": ["starter", "essentials", "pro", "performance"] },
+        "eqMode": { "type": "string", "enum": ["classic", "ezremix", "moderneq", "stems5"] },
+        "keyDisplayMode": { "type": "string", "enum": ["musical", "harmonic"] },
+        "headphoneMode": { "type": "string", "enum": ["aux_wired", "bluetooth_headphones", "split_mono_cue"] },
+        "speakerMode": { "type": "string", "enum": ["pure_aux_35mm", "dj2go2_main_out", "bluetooth_speaker"] },
+        "quotaLimitGb": { "type": "number" },
+        "quotaUsedBytes": { "type": "number" },
+        "allowAiAppChanges": { "type": "boolean" },
+        "allowAiLiveRecommendations": { "type": "boolean" },
+        "sixMonthMajorUpdateAnchor": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "themeMode", "skinLayout", "eqMode", "quotaLimitGb", "quotaUsedBytes", "updatedAt"]
+    },
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Isolated PII and local PIN verifier metadata restricted strictly to the owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "age": { "type": "number" },
+        "sex": { "type": "string", "enum": ["M", "F", "O"] },
+        "pinHash": { "type": "string", "maxLength": 256 },
+        "rememberDevice": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "age", "sex", "updatedAt"]
+    },
+    "LibraryTrack": {
+      "title": "LibraryTrack",
+      "description": "Synced DJ track metadata, cues, flexible beatgrids, trim bounds, and stems presets.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "artist": { "type": "string", "maxLength": 120 },
+        "genre": { "type": "string", "maxLength": 60 },
+        "bpm": { "type": "number" },
+        "camelotKey": { "type": "string", "maxLength": 12 },
+        "musicalKey": { "type": "string", "maxLength": 16 },
+        "rating": { "type": "number" },
+        "crateColor": { "type": "string", "maxLength": 24 },
+        "deleteLocked": { "type": "boolean" },
+        "trimStartSec": { "type": "number" },
+        "trimEndSec": { "type": "number" },
+        "gainDb": { "type": "number" },
+        "hotCues": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "title", "bpm", "camelotKey", "updatedAt"]
+    },
+    "MonkeyChat": {
+      "title": "MonkeyChat",
+      "description": "Synced DJ Monkey AI local session chat history and voice preference.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "voiceId": { "type": "string", "enum": ["m1", "m2", "m3", "f1", "f2", "f3"] },
+        "messages": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "title", "voiceId", "messages", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authoritative admin membership record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "grantedBy": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "AdminInvite": {
+      "title": "AdminInvite",
+      "description": "Email invitation for granting admin rights.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "invitedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "invitedByUid", "status", "createdAt"]
+    },
+    "IngresoLog": {
+      "title": "IngresoLog",
+      "description": "Access login record displayed in the bottom red INGRESOS ledger.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["admin", "user"] },
+        "quotaLabel": { "type": "string", "enum": ["2 TB", "500 GB"] },
+        "mode": { "type": "string", "enum": ["online", "offline"] },
+        "deviceLabel": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "username", "email", "role", "quotaLabel", "mode", "createdAt"]
+    },
+    "SystemUpdateNotice": {
+      "title": "SystemUpdateNotice",
+      "description": "Non-disruptive opt-in update notice published by admin.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "notes": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "publishedByEmail": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version", "title", "notes", "publishedByEmail", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "User DJ booth settings, quotas, and AI permissions."
+    },
+    "/users/{uid}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Private PII profile isolated to owner and admin."
+    },
+    "/users/{uid}/libraryTracks/{trackId}": {
+      "schema": { "$ref": "#/entities/LibraryTrack" },
+      "description": "User synced tracks, hot cues, beatgrids, trim bounds, and stems."
+    },
+    "/users/{uid}/monkeyChats/{chatId}": {
+      "schema": { "$ref": "#/entities/MonkeyChat" },
+      "description": "Synced DJ Monkey AI conversation sessions."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Verified administrator role documents."
+    },
+    "/adminInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/AdminInvite" },
+      "description": "Admin invitations managed by primary administrator."
+    },
+    "/ingresos/{entryId}": {
+      "schema": { "$ref": "#/entities/IngresoLog" },
+      "description": "Access login history displayed in the bottom red INGRESOS ledger."
+    },
+    "/system/{docId}": {
+      "schema": { "$ref": "#/entities/SystemUpdateNotice" },
+      "description": "System-wide opt-in update announcements."
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "Menahem Pro Dj Programs v2",
+  "description": "Cabina DJ 4K, Numark DJ2GO2 Touch, EQ 5-Knob y DJ Monkey AI Local",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

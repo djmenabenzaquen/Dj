@@ -1,0 +1,140 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --cabin-bg: #fffdf7;
+  --cabin-surface: #ffffff;
+  --cabin-panel: #f4f6f8;
+  --cabin-border: #d6d3cd;
+  --cabin-text: #000000;
+  --cabin-muted: #374151;
+}
+
+html.dark {
+  --cabin-bg: #050505;
+  --cabin-surface: #0c0f14;
+  --cabin-panel: #131720;
+  --cabin-border: #1f2937;
+  --cabin-text: #ffffff;
+  --cabin-muted: #94a3b8;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  background-color: var(--cabin-bg);
+  color: var(--cabin-text);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #10b981;
+  outline-offset: 1px;
+}
+
+.font-display {
+  font-family: "Outfit", "Plus Jakarta Sans", system-ui, sans-serif;
+}
+
+.font-mono-tech {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vinyl-spin {
+  animation: spinSlow 2.4s linear infinite;
+}
+
+.vinyl-paused {
+  animation: spinSlow 2.4s linear infinite;
+  animation-play-state: paused;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 3px;
+}
+
+/* Figuras 3D de colores (CSS 3D preserve-3d) */
+.menahem-3d-scene {
+  perspective: 900px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.menahem-3d-cube {
+  --cube-size: 96px;
+  --cube-half: 48px;
+  width: var(--cube-size);
+  height: var(--cube-size);
+  position: relative;
+  transform-style: preserve-3d;
+  animation: menahemSpin3d 8s linear infinite;
+}
+
+.menahem-3d-cube--sm {
+  --cube-size: 28px;
+  --cube-half: 14px;
+}
+
+.menahem-3d-face {
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  opacity: 0.9;
+  box-shadow: 0 0 18px rgba(0, 0, 0, 0.4);
+}
+
+.menahem-3d-cube--sm .menahem-3d-face {
+  border-radius: 4px;
+  box-shadow: 0 0 8px rgba(0, 0, 0, 0.35);
+}
+
+.menahem-3d-face--front  { transform: translateZ(var(--cube-half)); background: linear-gradient(135deg, #ff2a6d, #ff7b54); }
+.menahem-3d-face--back   { transform: rotateY(180deg) translateZ(var(--cube-half)); background: linear-gradient(135deg, #05d9e8, #2563eb); }
+.menahem-3d-face--right  { transform: rotateY(90deg) translateZ(var(--cube-half)); background: linear-gradient(135deg, #34d399, #059669); }
+.menahem-3d-face--left   { transform: rotateY(-90deg) translateZ(var(--cube-half)); background: linear-gradient(135deg, #fbbf24, #d97706); }
+.menahem-3d-face--top    { transform: rotateX(90deg) translateZ(var(--cube-half)); background: linear-gradient(135deg, #a855f7, #ec4899); }
+.menahem-3d-face--bottom { transform: rotateX(-90deg) translateZ(var(--cube-half)); background: linear-gradient(135deg, #38bdf8, #818cf8); }
+
+@keyframes menahemSpin3d {
+  from {
+    transform: rotateX(-22deg) rotateY(0deg);
+  }
+  to {
+    transform: rotateX(-22deg) rotateY(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .menahem-3d-cube {
+    animation-play-state: paused;
+  }
+}
